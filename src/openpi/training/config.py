@@ -18,6 +18,7 @@ import openpi.models.pi0_config as pi0_config
 import openpi.models.pi0_fast as pi0_fast
 import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
+import openpi.policies.boxuav_policy as boxuav_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.shared.download as _download
@@ -65,6 +66,8 @@ class AssetsConfig:
 class DataConfig:
     # LeRobot repo id. If None, fake data will be created.
     repo_id: str | None = None
+    # Local directory containing raw BoxUAV episodes.
+    data_dir: str | None = None
     # Directory within the assets directory containing the data assets.
     asset_id: str | None = None
     # Contains precomputed normalization stats. If None, normalization will not be performed.
@@ -222,6 +225,33 @@ class SimpleDataConfig(DataConfigFactory):
             self.create_base_config(assets_dirs, model_config),
             data_transforms=self.data_transforms(model_config),
             model_transforms=self.model_transforms(model_config),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class BoxUAVDataConfig(DataConfigFactory):
+    repo_id: str = "demo1-3k"
+    data_dir: str = str(pathlib.Path(__file__).resolve().parents[4] / "demo1-3k")
+    depth_min: float = 0.1
+    depth_max: float = 30.0
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        assert isinstance(model_config, pi0_config.Pi0Config)
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            data_dir=self.data_dir,
+            data_transforms=_transforms.Group(
+                inputs=[
+                    boxuav_policy.BoxUAVInputs(
+                        use_depth=model_config.use_depth,
+                        depth_min=self.depth_min,
+                        depth_max=self.depth_max,
+                    )
+                ],
+                outputs=[boxuav_policy.BoxUAVOutputs()],
+            ),
+            model_transforms=ModelTransformFactory()(model_config),
         )
 
 
@@ -507,8 +537,11 @@ class TrainConfig:
     # Number of workers to use for the data loader. Increasing this number will speed up data loading but
     # will increase memory and CPU usage.
     num_workers: int = 2
-    # Number of train steps (batches) to run.
+    # Number of train steps (batches) to run; derived at startup when num_epochs is set.
     num_train_steps: int = 30_000
+    # If set, the JAX trainer computes total steps from the data loader's batches per epoch.
+    num_epochs: int | None = None
+    warmup_ratio: float = 0.05
 
     # How often (in steps) to log training metrics.
     log_interval: int = 100
@@ -554,10 +587,41 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+        if self.num_epochs is not None and self.num_epochs <= 0:
+            raise ValueError("num_epochs must be positive.")
+        if not 0 <= self.warmup_ratio < 1:
+            raise ValueError("warmup_ratio must be in [0, 1).")
 
 
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
+    TrainConfig(
+        name="boxuav_pi05",
+        project_name="BoxUAV",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m",
+            action_horizon=10,
+        ),
+        data=BoxUAVDataConfig(),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/mnt/project_modelware/hxguan/hyk/bh/cvpr27/PointUAV/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            peak_lr=5e-5,
+            decay_lr=5e-6,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        freeze_filter=pi0_config.Pi0Config(
+            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m"
+        ).get_freeze_filter(),
+        batch_size=16,
+        num_workers=8,
+        num_epochs=12,
+        warmup_ratio=0.05,
+        ema_decay=None,
+    ),
     #
     # Inference Aloha configs.
     #

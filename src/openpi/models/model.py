@@ -17,7 +17,6 @@ import safetensors
 import torch
 
 from openpi.models_pytorch import pi0_pytorch
-from openpi.shared import image_tools
 import openpi.shared.array_typing as at
 
 logger = logging.getLogger("openpi")
@@ -34,11 +33,10 @@ class ModelType(enum.Enum):
     PI05 = "pi05"
 
 
-# Default camera views used by the original openpi configs.
+# BoxUAV always uses the first reference frame and the current frame.
 IMAGE_KEYS = (
-    "base_0_rgb",
-    "left_wrist_0_rgb",
-    "right_wrist_0_rgb",
+    "reference_rgb",
+    "current_rgb",
 )
 
 
@@ -55,12 +53,12 @@ IMAGE_RESOLUTION = (224, 224)
 # {
 #     # Observation data.
 #     "image": {
-#         "base_0_rgb": (float32|uint8)[*b, h, w, 3],  # RGB image in [-1, 1] or [0, 255]
-#         ...  # Additional camera views
+#         "reference_rgb": (float32|uint8)[*b, h, w, 3],  # RGB image in [-1, 1] or [0, 255]
+#         "current_rgb": (float32|uint8)[*b, h, w, 3],
 #     },
 #     "image_mask": {
-#         "base_0_rgb": bool[*b],  # True if image is valid
-#         ...  # Masks for additional views
+#         "reference_rgb": bool[*b],  # True if image is valid
+#         "current_rgb": bool[*b],
 #     },
 #     "state": float32[*b, s],  # Low-dimensional robot state
 #     "tokenized_prompt": int32[*b, l],  # Optional, tokenized language prompt
@@ -68,10 +66,10 @@ IMAGE_RESOLUTION = (224, 224)
 #     "token_ar_mask": int32[*b, l],  # Optional, autoregressive mask for FAST model
 #     "token_loss_mask": bool[*b, l],  # Optional, loss mask for FAST model
 #     "depth": {  # Optional, normalized log-depth aligned with the RGB images
-#         "base_0_rgb": float32[*b, h, w, 1],  # Same keys as "image", values in [-1, 1]
-#         ...
+#         "reference_rgb": float32[*b, h, w, 1],  # Same keys as "image", values in [-1, 1]
+#         "current_rgb": float32[*b, h, w, 1],
 #     },
-#     "reference_box": float32[*b, 4],  # Optional, valid first-frame xyxy box
+#     "reference_box": float32[*b, 4],  # Required, valid first-frame xyxy box
 #     "target_box": float32[*b, 4],  # Valid current-frame ground truth for training; omitted at inference
 #     # Both boxes use [0, 1] coordinates on the resized/padded model input images.
 #
@@ -99,6 +97,8 @@ class Observation(Generic[ArrayT]):
     image_masks: dict[str, at.Bool[ArrayT, "*b"]]
     # Low-dimensional robot state.
     state: at.Float[ArrayT, "*b s"]
+    # Valid first-frame reference box; always required, with no validity bit.
+    reference_box: at.Float[ArrayT, "*b 4"]
 
     # Tokenized prompt.
     tokenized_prompt: at.Int[ArrayT, "*b l"] | None = None
@@ -114,8 +114,6 @@ class Observation(Generic[ArrayT]):
 
     # BoxUAV: aligned, normalized log-depth; no uint8 RGB conversion is applied.
     depth_images: dict[str, at.Float[ArrayT, "*b h w 1"]] | None = None
-    # Valid first-frame reference box; no validity bit is needed.
-    reference_box: at.Float[ArrayT, "*b 4"] | None = None
     # Current-frame ground truth is supervision only, never an input to the prefix.
     # Valid for every training sample; omitted at inference.
     target_box: at.Float[ArrayT, "*b 4"] | None = None
@@ -141,7 +139,7 @@ class Observation(Generic[ArrayT]):
             token_ar_mask=data.get("token_ar_mask"),
             token_loss_mask=data.get("token_loss_mask"),
             depth_images=data.get("depth"),
-            reference_box=data.get("reference_box"),
+            reference_box=data["reference_box"],
             target_box=data.get("target_box"),
         )
 
@@ -151,7 +149,7 @@ class Observation(Generic[ArrayT]):
         result["image"] = result.pop("images")
         result["image_mask"] = result.pop("image_masks")
         result["depth"] = result.pop("depth_images")
-        for key in ("depth", "reference_box", "target_box"):
+        for key in ("depth", "target_box"):
             if result[key] is None:
                 result.pop(key)
         return result
@@ -167,18 +165,16 @@ def preprocess_observation(
     observation: Observation,
     *,
     train: bool = False,
-    image_keys: Sequence[str] | None = None,
+    image_keys: Sequence[str] = IMAGE_KEYS,
     image_resolution: tuple[int, int] = IMAGE_RESOLUTION,
 ) -> Observation:
-    """Resize aligned images if necessary and fill in missing image masks.
+    """Validate prepared images and fill in missing image masks.
 
     BoxUAV disables all random image augmentations, including during training.
-    When boxes are present, data transforms must resize/pad RGB, depth, and boxes together beforehand.
-    The rng/train arguments are retained for compatibility with the model callers.
+    Data transforms must resize/pad RGB, depth, and boxes together beforehand.
+    The rng/train arguments keep the existing model call sites unchanged.
     """
 
-    if image_keys is None:
-        image_keys = tuple(observation.images)
     if not set(image_keys).issubset(observation.images):
         raise ValueError(f"images dict missing keys: expected {image_keys}, got {list(observation.images)}")
     if observation.depth_images is not None and set(observation.depth_images) != set(observation.images):
@@ -196,12 +192,7 @@ def preprocess_observation(
             if depth.shape != (*image.shape[:-1], 1):
                 raise ValueError(f"Depth for {key} must have shape {(*image.shape[:-1], 1)}, got {depth.shape}")
         if image.shape[1:3] != image_resolution:
-            if observation.reference_box is not None or observation.target_box is not None:
-                raise ValueError("Resize/pad images and boxes together in the data transforms before preprocessing.")
-            logger.info(f"Resizing image {key} from {image.shape[1:3]} to {image_resolution}")
-            image = image_tools.resize_with_pad(image, *image_resolution)
-            if depth is not None:
-                depth = image_tools.resize_with_pad(depth, *image_resolution)
+            raise ValueError("Resize/pad images and boxes together in the data transforms before preprocessing.")
 
         # No random crop, rotation, or color jitter: preserve RGB/depth/box alignment.
         out_images[key] = image

@@ -12,6 +12,8 @@ import numpy as np
 import torch
 
 import openpi.models.model as _model
+import openpi.models.pi0_config as _pi0_config
+from openpi.training.boxuav_dataset import BoxUAVDataset
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
@@ -45,6 +47,11 @@ class DataLoader(Protocol[T_co]):
     def data_config(self) -> _config.DataConfig:
         """Get the data config for this data loader."""
         raise NotImplementedError("Subclasses of DataLoader should implement data_config.")
+
+    @property
+    def num_batches_per_epoch(self) -> int:
+        """Number of batches in one dataset pass, respecting drop_last."""
+        raise NotImplementedError("Subclasses of DataLoader should implement num_batches_per_epoch.")
 
     def __iter__(self) -> Iterator[T_co]:
         raise NotImplementedError("Subclasses of DataLoader should implement __iter__.")
@@ -131,6 +138,10 @@ def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
     """Create a dataset for training."""
+    if data_config.data_dir is not None:
+        assert isinstance(model_config, _pi0_config.Pi0Config)
+        return BoxUAVDataset(data_config.data_dir, action_horizon, use_depth=model_config.use_depth)
+
     repo_id = data_config.repo_id
     if repo_id is None:
         raise ValueError("Repo ID is not set. Cannot create dataset.")
@@ -534,6 +545,12 @@ class DataLoaderImpl(DataLoader):
 
     def data_config(self) -> _config.DataConfig:
         return self._data_config
+
+    @property
+    def num_batches_per_epoch(self) -> int:
+        if not isinstance(self._data_loader, TorchDataLoader):
+            raise NotImplementedError("Epoch-based training requires a TorchDataLoader.")
+        return len(self._data_loader.torch_loader)
 
     def __iter__(self):
         for batch in self._data_loader:

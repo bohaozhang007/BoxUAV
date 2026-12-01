@@ -7,6 +7,7 @@ import flax.traverse_util as traverse_util
 import jax
 import numpy as np
 from openpi_client import image_tools
+from PIL import Image
 
 from openpi.models import tokenizer as _tokenizer
 from openpi.shared import array_typing as at
@@ -183,11 +184,42 @@ class Unnormalize(DataTransformFn):
 
 @dataclasses.dataclass(frozen=True)
 class ResizeImages(DataTransformFn):
+    """Resize/pad unbatched RGB, optional log-depth, and aligned xyxy boxes.
+
+    Boxes are normalized to their input images on entry and to the padded images on return.
+    Depth is already normalized to [-1, 1]; padding uses -1.
+    """
+
     height: int
     width: int
 
     def __call__(self, data: DataDict) -> DataDict:
-        data["image"] = {k: image_tools.resize_with_pad(v, self.height, self.width) for k, v in data["image"].items()}
+        for image_key, box_key in (("reference_rgb", "reference_box"), ("current_rgb", "target_box")):
+            image = data["image"][image_key]
+            height, width = image.shape[:2]
+            # Match the integer rounding and centered padding used by resize_with_pad.
+            ratio = max(width / self.width, height / self.height)
+            resized_height, resized_width = int(height / ratio), int(width / ratio)
+            top, left = (self.height - resized_height) // 2, (self.width - resized_width) // 2
+            data["image"][image_key] = image_tools.resize_with_pad(image, self.height, self.width)
+
+            if (box := data.get(box_key)) is not None:
+                scale = np.asarray([resized_width, resized_height] * 2, dtype=np.float32)
+                offset = np.asarray([left, top] * 2, dtype=np.float32)
+                size = np.asarray([self.width, self.height] * 2, dtype=np.float32)
+                data[box_key] = (np.asarray(box, dtype=np.float32) * scale + offset) / size
+
+            if data.get("depth") is not None:
+                depth = np.asarray(data["depth"][image_key], dtype=np.float32)
+                if depth.shape != (height, width, 1):
+                    raise ValueError(f"Depth for {image_key} must have shape {(height, width, 1)}, got {depth.shape}")
+                # PIL mode F preserves float log-depth; nearest avoids mixing invalid and valid depths.
+                resized_depth = Image.fromarray(depth[..., 0]).resize(
+                    (resized_width, resized_height), resample=Image.Resampling.NEAREST
+                )
+                padded_depth = np.full((self.height, self.width, 1), -1.0, dtype=np.float32)
+                padded_depth[top : top + resized_height, left : left + resized_width, 0] = np.asarray(resized_depth)
+                data["depth"][image_key] = padded_depth
         return data
 
 

@@ -1,6 +1,7 @@
 import dataclasses
 import functools
 import logging
+import math
 import platform
 from typing import Any
 
@@ -191,6 +192,36 @@ def train_step(
     return new_state, info
 
 
+def _resolve_training_schedule(
+    config: _config.TrainConfig, data_loader: _data_loader.DataLoader
+) -> _config.TrainConfig:
+    if config.num_epochs is None:
+        return config
+    if not isinstance(config.lr_schedule, _optimizer.CosineDecaySchedule):
+        raise ValueError("Epoch-based training requires CosineDecaySchedule.")
+
+    steps_per_epoch = data_loader.num_batches_per_epoch
+    num_train_steps = steps_per_epoch * config.num_epochs
+    warmup_steps = math.ceil(num_train_steps * config.warmup_ratio)
+    if num_train_steps <= warmup_steps:
+        raise ValueError("Training must have at least one step after warmup.")
+
+    config = dataclasses.replace(
+        config,
+        num_train_steps=num_train_steps,
+        lr_schedule=dataclasses.replace(config.lr_schedule, warmup_steps=warmup_steps, decay_steps=num_train_steps),
+    )
+    logging.info(
+        "Training schedule: %d epochs x %d steps = %d total steps; warmup=%d steps (%.1f%%).",
+        config.num_epochs,
+        steps_per_epoch,
+        num_train_steps,
+        warmup_steps,
+        100 * config.warmup_ratio,
+    )
+    return config
+
+
 def main(config: _config.TrainConfig):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
@@ -209,6 +240,13 @@ def main(config: _config.TrainConfig):
     data_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
     replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
 
+    data_loader = _data_loader.create_data_loader(
+        config,
+        sharding=data_sharding,
+        shuffle=True,
+    )
+    config = _resolve_training_schedule(config, data_loader)
+
     checkpoint_manager, resuming = _checkpoints.initialize_checkpoint_dir(
         config.checkpoint_dir,
         keep_period=config.keep_period,
@@ -217,11 +255,6 @@ def main(config: _config.TrainConfig):
     )
     init_wandb(config, resuming=resuming, enabled=config.wandb_enabled)
 
-    data_loader = _data_loader.create_data_loader(
-        config,
-        sharding=data_sharding,
-        shuffle=True,
-    )
     data_iter = iter(data_loader)
     batch = next(data_iter)
     logging.info(f"Initialized data loader:\n{training_utils.array_tree_to_info(batch)}")
