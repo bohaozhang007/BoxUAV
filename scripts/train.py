@@ -2,6 +2,7 @@ import dataclasses
 import functools
 import logging
 import math
+import os
 import platform
 from typing import Any
 
@@ -148,15 +149,17 @@ def train_step(
     def loss_fn(
         model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
     ):
-        chunked_loss = model.compute_loss(rng, observation, actions, train=True)
-        return jnp.mean(chunked_loss)
+        chunked_loss, metrics = model.compute_loss(rng, observation, actions, train=True, return_metrics=True)
+        return jnp.mean(chunked_loss), metrics
 
     train_rng = jax.random.fold_in(rng, state.step)
     observation, actions = batch
 
     # Filter out frozen params.
     diff_state = nnx.DiffState(0, config.trainable_filter)
-    loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(model, train_rng, observation, actions)
+    (loss, metrics), grads = nnx.value_and_grad(loss_fn, argnums=diff_state, has_aux=True)(
+        model, train_rng, observation, actions
+    )
 
     params = state.params.filter(config.trainable_filter)
     updates, new_opt_state = state.tx.update(grads, state.opt_state, params)
@@ -188,6 +191,7 @@ def train_step(
         "loss": loss,
         "grad_norm": optax.global_norm(grads),
         "param_norm": optax.global_norm(kernel_params),
+        **metrics,
     }
     return new_state, info
 
@@ -228,9 +232,35 @@ def _resolve_training_schedule(
     return config
 
 
+def _checkpoint_metadata(config: _config.TrainConfig) -> dict[str, Any]:
+    return {
+        "train_config": dataclasses.asdict(config),
+        "xla_flags": os.environ.get("XLA_FLAGS", ""),
+        "depth": {
+            "enabled": config.model.use_depth,
+            "clip_range_m": [config.data.depth_min, config.data.depth_max],
+            "encoding": "log-depth scaled to [-1, 1]; invalid values replaced by depth_max",
+        },
+        "actions": {
+            "names": ["dx_body", "dy_body", "dz_body", "dyaw", "progress"],
+            "units": ["m", "m", "m", "rad", "unitless"],
+            "frame": "current-frame yaw-local axes: forward, right, up",
+            "terminal": [0, 0, 0, 0, 1],
+            "padding": "repeat terminal action; padding remains supervised",
+        },
+        "progress": {"definition": "frame_index / (episode_length - 1)", "range": [0, 1], "normalized": False},
+    }
+
+
 def main(config: _config.TrainConfig):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
+
+    # Match PointUAV's workaround for the Triton GEMM illegal memory access on this JAX/CUDA stack.
+    flags = os.environ.get("XLA_FLAGS", "")
+    if "--xla_gpu_enable_triton_gemm" not in flags:
+        os.environ["XLA_FLAGS"] = f"{flags} --xla_gpu_enable_triton_gemm=false".strip()
+        logging.info("Disabling XLA Triton GEMM; leaving other XLA options unchanged.")
 
     if config.batch_size % jax.device_count() != 0:
         raise ValueError(
@@ -252,6 +282,7 @@ def main(config: _config.TrainConfig):
         shuffle=True,
     )
     config = _resolve_training_schedule(config, data_loader)
+    checkpoint_metadata = _checkpoint_metadata(config)
 
     checkpoint_manager, resuming = _checkpoints.initialize_checkpoint_dir(
         config.checkpoint_dir,
@@ -310,7 +341,9 @@ def main(config: _config.TrainConfig):
 
         completed_steps = step + 1
         if completed_steps % config.save_interval == 0 or completed_steps == config.num_train_steps:
-            _checkpoints.save_state(checkpoint_manager, train_state, data_loader, completed_steps)
+            _checkpoints.save_state(
+                checkpoint_manager, train_state, data_loader, completed_steps, metadata=checkpoint_metadata
+            )
 
     logging.info("Waiting for checkpoint manager to finish")
     checkpoint_manager.wait_until_finished()

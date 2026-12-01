@@ -235,8 +235,14 @@ class Pi0(_model.BaseModel):
 
     @override
     def compute_loss(
-        self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
-    ) -> at.Float[at.Array, "*b ah"]:
+        self,
+        rng: at.KeyArrayLike,
+        observation: _model.Observation,
+        actions: _model.Actions,
+        *,
+        train: bool = False,
+        return_metrics: bool = False,
+    ) -> at.Float[at.Array, "*b ah"] | tuple[at.Float[at.Array, "*b ah"], dict[str, at.Array]]:
         if observation.target_box is None:
             raise ValueError("compute_loss requires the current-frame target_box.")
         preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
@@ -261,9 +267,20 @@ class Pi0(_model.BaseModel):
         )
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
-        action_loss = jnp.mean(jnp.square(v_t - u_t), axis=-1)
+        squared_error = jnp.square(v_t - u_t)
+        action_loss = jnp.mean(squared_error, axis=-1)
         box_loss = jnp.mean(jnp.abs(predicted_box - observation.target_box), axis=-1)
-        return action_loss + 0.1 * box_loss[:, None]
+        loss = action_loss + 0.1 * box_loss[:, None]
+        if return_metrics:
+            # Diagnostic means only; the objective still averages all padded action dimensions.
+            return loss, {
+                "action_loss": jnp.mean(squared_error[..., :4]),
+                "progress_loss": jnp.mean(squared_error[..., 4]),
+                "flow_loss": jnp.mean(action_loss),
+                "box_loss": jnp.mean(box_loss),
+                "weighted_box_loss": 0.1 * jnp.mean(box_loss),
+            }
+        return loss
 
     @override
     def sample_actions(

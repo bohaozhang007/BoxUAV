@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures as futures
 import dataclasses
+import json
 import logging
-from typing import Protocol
+from typing import Any, Protocol
 
 from etils import epath
 import jax
@@ -67,13 +68,20 @@ def save_state(
     state: training_utils.TrainState,
     data_loader: _data_loader.DataLoader,
     step: int,
+    *,
+    metadata: dict[str, Any] | None = None,
 ):
+    # Snapshot before asynchronous saving; filters and paths use their string representations.
+    metadata_json = None if metadata is None else json.dumps({**metadata, "step": step}, indent=2, default=str) + "\n"
+
     def save_assets(directory: epath.Path):
         # Save the normalization stats.
         data_config = data_loader.data_config()
         norm_stats = data_config.norm_stats
         if norm_stats is not None and data_config.asset_id is not None:
             _normalize.save(directory / data_config.asset_id, norm_stats)
+        if metadata_json is not None:
+            (directory / "metadata.json").write_text(metadata_json)
 
     # Split params that can be used for inference into a separate item.
     with at.disable_typechecking():
