@@ -6,7 +6,6 @@ import logging
 import pathlib
 from typing import Generic, TypeVar
 
-import augmax
 from flax import nnx
 from flax import struct
 from flax import traverse_util
@@ -35,7 +34,7 @@ class ModelType(enum.Enum):
     PI05 = "pi05"
 
 
-# The model always expects these images
+# Default camera views used by the original openpi configs.
 IMAGE_KEYS = (
     "base_0_rgb",
     "left_wrist_0_rgb",
@@ -68,6 +67,13 @@ IMAGE_RESOLUTION = (224, 224)
 #     "tokenized_prompt_mask": bool[*b, l],  # Optional, mask for tokenized prompt
 #     "token_ar_mask": int32[*b, l],  # Optional, autoregressive mask for FAST model
 #     "token_loss_mask": bool[*b, l],  # Optional, loss mask for FAST model
+#     "depth": {  # Optional, normalized log-depth aligned with the RGB images
+#         "base_0_rgb": float32[*b, h, w, 1],  # Same keys as "image", values in [-1, 1]
+#         ...
+#     },
+#     "reference_box": float32[*b, 4],  # Optional, valid first-frame xyxy box
+#     "target_box": float32[*b, 4],  # Valid current-frame ground truth for training; omitted at inference
+#     # Both boxes use [0, 1] coordinates on the resized/padded model input images.
 #
 #      # Actions data.
 #      "actions": float32[*b ah ad]
@@ -106,6 +112,14 @@ class Observation(Generic[ArrayT]):
     # Token loss mask (for FAST autoregressive model).
     token_loss_mask: at.Bool[ArrayT, "*b l"] | None = None
 
+    # BoxUAV: aligned, normalized log-depth; no uint8 RGB conversion is applied.
+    depth_images: dict[str, at.Float[ArrayT, "*b h w 1"]] | None = None
+    # Valid first-frame reference box; no validity bit is needed.
+    reference_box: at.Float[ArrayT, "*b 4"] | None = None
+    # Current-frame ground truth is supervision only, never an input to the prefix.
+    # Valid for every training sample; omitted at inference.
+    target_box: at.Float[ArrayT, "*b 4"] | None = None
+
     @classmethod
     def from_dict(cls, data: at.PyTree[ArrayT]) -> "Observation[ArrayT]":
         """This method defines the mapping between unstructured data (i.e., nested dict) to the structured Observation format."""
@@ -126,6 +140,9 @@ class Observation(Generic[ArrayT]):
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
             token_ar_mask=data.get("token_ar_mask"),
             token_loss_mask=data.get("token_loss_mask"),
+            depth_images=data.get("depth"),
+            reference_box=data.get("reference_box"),
+            target_box=data.get("target_box"),
         )
 
     def to_dict(self) -> at.PyTree[ArrayT]:
@@ -133,6 +150,10 @@ class Observation(Generic[ArrayT]):
         result = dataclasses.asdict(self)
         result["image"] = result.pop("images")
         result["image_mask"] = result.pop("image_masks")
+        result["depth"] = result.pop("depth_images")
+        for key in ("depth", "reference_box", "target_box"):
+            if result[key] is None:
+                result.pop(key)
         return result
 
 
@@ -146,47 +167,46 @@ def preprocess_observation(
     observation: Observation,
     *,
     train: bool = False,
-    image_keys: Sequence[str] = IMAGE_KEYS,
+    image_keys: Sequence[str] | None = None,
     image_resolution: tuple[int, int] = IMAGE_RESOLUTION,
 ) -> Observation:
-    """Preprocess the observations by performing image augmentations (if train=True), resizing (if necessary), and
-    filling in a default image mask (if necessary).
+    """Resize aligned images if necessary and fill in missing image masks.
+
+    BoxUAV disables all random image augmentations, including during training.
+    When boxes are present, data transforms must resize/pad RGB, depth, and boxes together beforehand.
+    The rng/train arguments are retained for compatibility with the model callers.
     """
 
+    if image_keys is None:
+        image_keys = tuple(observation.images)
     if not set(image_keys).issubset(observation.images):
         raise ValueError(f"images dict missing keys: expected {image_keys}, got {list(observation.images)}")
+    if observation.depth_images is not None and set(observation.depth_images) != set(observation.images):
+        raise ValueError("depth_images must have the same keys as images.")
 
     batch_shape = observation.state.shape[:-1]
 
     out_images = {}
+    out_depths = {} if observation.depth_images is not None else None
     for key in image_keys:
         image = observation.images[key]
+        depth = None
+        if observation.depth_images is not None:
+            depth = jnp.asarray(observation.depth_images[key], dtype=jnp.float32)
+            if depth.shape != (*image.shape[:-1], 1):
+                raise ValueError(f"Depth for {key} must have shape {(*image.shape[:-1], 1)}, got {depth.shape}")
         if image.shape[1:3] != image_resolution:
+            if observation.reference_box is not None or observation.target_box is not None:
+                raise ValueError("Resize/pad images and boxes together in the data transforms before preprocessing.")
             logger.info(f"Resizing image {key} from {image.shape[1:3]} to {image_resolution}")
             image = image_tools.resize_with_pad(image, *image_resolution)
+            if depth is not None:
+                depth = image_tools.resize_with_pad(depth, *image_resolution)
 
-        if train:
-            # Convert from [-1, 1] to [0, 1] for augmax.
-            image = image / 2.0 + 0.5
-
-            transforms = []
-            if "wrist" not in key:
-                height, width = image.shape[1:3]
-                transforms += [
-                    augmax.RandomCrop(int(width * 0.95), int(height * 0.95)),
-                    augmax.Resize(width, height),
-                    augmax.Rotate((-5, 5)),
-                ]
-            transforms += [
-                augmax.ColorJitter(brightness=0.3, contrast=0.4, saturation=0.5),
-            ]
-            sub_rngs = jax.random.split(rng, image.shape[0])
-            image = jax.vmap(augmax.Chain(*transforms))(sub_rngs, image)
-
-            # Back to [-1, 1].
-            image = image * 2.0 - 1.0
-
+        # No random crop, rotation, or color jitter: preserve RGB/depth/box alignment.
         out_images[key] = image
+        if out_depths is not None:
+            out_depths[key] = depth
 
     # obtain mask
     out_masks = {}
@@ -197,14 +217,10 @@ def preprocess_observation(
         else:
             out_masks[key] = jnp.asarray(observation.image_masks[key])
 
-    return Observation(
+    return observation.replace(
         images=out_images,
         image_masks=out_masks,
-        state=observation.state,
-        tokenized_prompt=observation.tokenized_prompt,
-        tokenized_prompt_mask=observation.tokenized_prompt_mask,
-        token_ar_mask=observation.token_ar_mask,
-        token_loss_mask=observation.token_loss_mask,
+        depth_images=out_depths,
     )
 
 
