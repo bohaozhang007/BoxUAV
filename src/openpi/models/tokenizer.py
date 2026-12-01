@@ -15,7 +15,9 @@ class PaligemmaTokenizer:
     def __init__(self, max_len: int = 48):
         self._max_len = max_len
 
-        path = download.maybe_download("gs://big_vision/paligemma_tokenizer.model", gs={"token": "anon"})
+        path = download.maybe_download(
+            "/mnt/project_modelware/hxguan/hyk/bh/cvpr27/PointUAV/.cache/openpi/big_vision/paligemma_tokenizer.model"
+        )
         with path.open("rb") as f:
             self._tokenizer = sentencepiece.SentencePieceProcessor(model_proto=f.read())
 

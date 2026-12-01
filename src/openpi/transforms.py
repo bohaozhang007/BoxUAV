@@ -136,14 +136,18 @@ class Normalize(DataTransformFn):
         )
 
     def _normalize(self, x, stats: NormStats):
-        mean, std = stats.mean[..., : x.shape[-1]], stats.std[..., : x.shape[-1]]
-        return (x - mean) / (std + 1e-6)
+        # Normalize only dimensions covered by stats; leave progress and padding unchanged.
+        dim = min(x.shape[-1], stats.mean.shape[-1])
+        normalized = (x[..., :dim] - stats.mean[..., :dim]) / (stats.std[..., :dim] + 1e-6)
+        return np.concatenate([normalized, x[..., dim:]], axis=-1)
 
     def _normalize_quantile(self, x, stats: NormStats):
         assert stats.q01 is not None
         assert stats.q99 is not None
-        q01, q99 = stats.q01[..., : x.shape[-1]], stats.q99[..., : x.shape[-1]]
-        return (x - q01) / (q99 - q01 + 1e-6) * 2.0 - 1.0
+        dim = min(x.shape[-1], stats.q01.shape[-1])
+        q01, q99 = stats.q01[..., :dim], stats.q99[..., :dim]
+        normalized = (x[..., :dim] - q01) / (q99 - q01 + 1e-6) * 2.0 - 1.0
+        return np.concatenate([normalized, x[..., dim:]], axis=-1)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -169,9 +173,9 @@ class Unnormalize(DataTransformFn):
         )
 
     def _unnormalize(self, x, stats: NormStats):
-        mean = pad_to_dim(stats.mean, x.shape[-1], axis=-1, value=0.0)
-        std = pad_to_dim(stats.std, x.shape[-1], axis=-1, value=1.0)
-        return x * (std + 1e-6) + mean
+        dim = min(x.shape[-1], stats.mean.shape[-1])
+        unnormalized = x[..., :dim] * (stats.std[..., :dim] + 1e-6) + stats.mean[..., :dim]
+        return np.concatenate([unnormalized, x[..., dim:]], axis=-1)
 
     def _unnormalize_quantile(self, x, stats: NormStats):
         assert stats.q01 is not None

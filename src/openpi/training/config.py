@@ -547,6 +547,8 @@ class TrainConfig:
     log_interval: int = 100
     # How often (in steps) to save checkpoints.
     save_interval: int = 1000
+    # If set with num_epochs, derive save_interval and keep_period from the data loader.
+    save_every_epochs: int | None = None
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
     keep_period: int | None = 5000
 
@@ -591,6 +593,8 @@ class TrainConfig:
             raise ValueError("num_epochs must be positive.")
         if not 0 <= self.warmup_ratio < 1:
             raise ValueError("warmup_ratio must be in [0, 1).")
+        if self.save_every_epochs is not None and self.save_every_epochs <= 0:
+            raise ValueError("save_every_epochs must be positive.")
 
 
 # Use `get_config` if you need to get a config by name in your code.
@@ -602,7 +606,8 @@ _CONFIGS = [
             pi05=True,
             paligemma_variant="gemma_2b_lora",
             action_expert_variant="gemma_300m",
-            action_horizon=10,
+            # Deployment plan: execute the first 2 predicted actions, then replan; implement later.
+            action_horizon=5,
         ),
         data=BoxUAVDataConfig(),
         weight_loader=weight_loaders.CheckpointWeightLoader(
@@ -620,6 +625,8 @@ _CONFIGS = [
         num_workers=8,
         num_epochs=12,
         warmup_ratio=0.05,
+        log_interval=1000,
+        save_every_epochs=3,
         ema_decay=None,
     ),
     #

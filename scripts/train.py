@@ -211,6 +211,12 @@ def _resolve_training_schedule(
         num_train_steps=num_train_steps,
         lr_schedule=dataclasses.replace(config.lr_schedule, warmup_steps=warmup_steps, decay_steps=num_train_steps),
     )
+    if config.save_every_epochs is not None:
+        save_interval = steps_per_epoch * config.save_every_epochs
+        config = dataclasses.replace(config, save_interval=save_interval, keep_period=save_interval)
+        logging.info(
+            "Saving and retaining checkpoints every %d steps (%d epochs).", save_interval, config.save_every_epochs
+        )
     logging.info(
         "Training schedule: %d epochs x %d steps = %d total steps; warmup=%d steps (%.1f%%).",
         config.num_epochs,
@@ -302,8 +308,9 @@ def main(config: _config.TrainConfig):
             infos = []
         batch = next(data_iter)
 
-        if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
-            _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
+        completed_steps = step + 1
+        if completed_steps % config.save_interval == 0 or completed_steps == config.num_train_steps:
+            _checkpoints.save_state(checkpoint_manager, train_state, data_loader, completed_steps)
 
     logging.info("Waiting for checkpoint manager to finish")
     checkpoint_manager.wait_until_finished()

@@ -11,6 +11,7 @@ import tyro
 
 import openpi.models.model as _model
 import openpi.shared.normalize as normalize
+from openpi.training.boxuav_dataset import BoxUAVDataset
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
 import openpi.transforms as transforms
@@ -86,8 +87,39 @@ def create_rlds_dataloader(
     return data_loader, num_batches
 
 
+def compute_boxuav_stats(config: _config.TrainConfig, max_frames: int | None = None):
+    """Compute stats from the same state/action chunks used for training, without visual I/O."""
+    assert isinstance(config.data, _config.BoxUAVDataConfig)
+    dataset = BoxUAVDataset(config.data.data_dir, config.model.action_horizon, use_depth=False)
+    indices = np.arange(len(dataset))
+    if max_frames is not None and max_frames < len(indices):
+        indices = np.random.default_rng(config.seed).choice(indices, size=max_frames, replace=False)
+
+    stats = {key: normalize.RunningStats() for key in ("state", "actions")}
+    for start in tqdm.trange(0, len(indices), config.batch_size, desc="Computing BoxUAV stats"):
+        samples = [dataset.get_state_and_actions(int(index)) for index in indices[start : start + config.batch_size]]
+        for key, running_stats in stats.items():
+            # State: x/y/z/yaw. Actions: dx/dy/dz/dyaw. Progress is not normalized.
+            values = np.stack([sample[key][..., :4] for sample in samples]).astype(np.float64)
+            running_stats.update(values)
+
+    output_path = config.assets_dirs / (config.data.assets.asset_id or config.data.repo_id)
+    normalize.save(output_path, {key: value.get_statistics() for key, value in stats.items()})
+    print(
+        f"Wrote stats for {len(indices)} states and {len(indices) * config.model.action_horizon} action targets "
+        f"(including terminal padding) to {output_path / 'norm_stats.json'}. Progress is unchanged."
+    )
+
+
 def main(config_name: str, max_frames: int | None = None):
+    if max_frames is not None and max_frames < 2:
+        raise ValueError("max_frames must be at least 2.")
     config = _config.get_config(config_name)
+    if isinstance(config.data, _config.BoxUAVDataConfig):
+        # Avoid image transforms and tokenizer initialization when only numeric stats are needed.
+        compute_boxuav_stats(config, max_frames)
+        return
+
     data_config = config.data.create(config.assets_dirs, config.model)
 
     if data_config.rlds_data_dir is not None:

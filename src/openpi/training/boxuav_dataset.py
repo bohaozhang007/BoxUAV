@@ -111,18 +111,26 @@ class BoxUAVDataset:
     def __len__(self) -> int:
         return len(self._index)
 
+    def get_state_and_actions(self, index: int) -> dict:
+        """Get the training state/action chunk without reading images, depth, or masks."""
+        episode_index, frame_index = self._index[index]
+        episode = self._episodes[episode_index]
+        action_indices = np.minimum(frame_index + np.arange(self._action_horizon), len(episode.actions) - 1)
+        return {
+            "state": episode.states[frame_index].copy(),
+            "actions": episode.actions[action_indices],
+        }
+
     def __getitem__(self, index: int) -> dict:
         episode_index, frame_index = self._index[index]
         episode = self._episodes[episode_index]
         reference, current = episode.frames[0], episode.frames[frame_index]
-        action_indices = np.minimum(frame_index + np.arange(self._action_horizon), len(episode.actions) - 1)
         sample = {
+            **self.get_state_and_actions(index),
             "reference_rgb": _read_rgb(episode.path / reference["rgb"]),
             "current_rgb": _read_rgb(episode.path / current["rgb"]),
             "reference_box": _read_box(episode.path / reference["mask"], episode.target_id),
             "target_box": _read_box(episode.path / current["mask"], episode.target_id),
-            "state": episode.states[frame_index].copy(),
-            "actions": episode.actions[action_indices],
         }
         if self._use_depth:
             sample["reference_depth"] = _read_depth(episode.path / reference["depth"])
