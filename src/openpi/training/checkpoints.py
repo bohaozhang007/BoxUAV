@@ -72,7 +72,11 @@ def save_state(
     metadata: dict[str, Any] | None = None,
 ):
     # Snapshot before asynchronous saving; filters and paths use their string representations.
-    metadata_json = None if metadata is None else json.dumps({**metadata, "step": step}, indent=2, default=str) + "\n"
+    metadata_json = None if metadata is None else json.dumps(
+        {**metadata, "step": step},
+        indent=2,
+        default=str
+    ) + "\n"
 
     def save_assets(directory: epath.Path):
         # Save the normalization stats.

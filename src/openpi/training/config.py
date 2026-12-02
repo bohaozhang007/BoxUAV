@@ -236,10 +236,20 @@ class BoxUAVDataConfig(DataConfigFactory):
     depth_max: float = 30.0
 
     @override
-    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
-        assert isinstance(model_config, pi0_config.Pi0Config)
+    def create(
+        self,
+        assets_dirs: pathlib.Path,
+        model_config: _model.BaseModelConfig
+    ) -> DataConfig:
+        assert isinstance(
+            model_config,
+            pi0_config.Pi0Config
+        )
         return dataclasses.replace(
-            self.create_base_config(assets_dirs, model_config),
+            self.create_base_config(
+                assets_dirs,
+                model_config
+            ),
             data_dir=self.data_dir,
             data_transforms=_transforms.Group(
                 inputs=[
@@ -619,7 +629,8 @@ _CONFIGS = [
         ),
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         freeze_filter=pi0_config.Pi0Config(
-            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m"
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m"
         ).get_freeze_filter(),
         batch_size=16,
         num_workers=8,

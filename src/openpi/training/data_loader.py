@@ -139,8 +139,15 @@ def create_torch_dataset(
 ) -> Dataset:
     """Create a dataset for training."""
     if data_config.data_dir is not None:
-        assert isinstance(model_config, _pi0_config.Pi0Config)
-        return BoxUAVDataset(data_config.data_dir, action_horizon, use_depth=model_config.use_depth)
+        assert isinstance(
+            model_config,
+            _pi0_config.Pi0Config
+        )
+        return BoxUAVDataset(
+            data_config.data_dir,
+            action_horizon,
+            use_depth=model_config.use_depth
+        )
 
     repo_id = data_config.repo_id
     if repo_id is None:
@@ -548,7 +555,10 @@ class DataLoaderImpl(DataLoader):
 
     @property
     def num_batches_per_epoch(self) -> int:
-        if not isinstance(self._data_loader, TorchDataLoader):
+        if not isinstance(
+            self._data_loader,
+            TorchDataLoader
+        ):
             raise NotImplementedError("Epoch-based training requires a TorchDataLoader.")
         return len(self._data_loader.torch_loader)
 

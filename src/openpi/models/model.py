@@ -188,7 +188,10 @@ def preprocess_observation(
         image = observation.images[key]
         depth = None
         if observation.depth_images is not None:
-            depth = jnp.asarray(observation.depth_images[key], dtype=jnp.float32)
+            depth = jnp.asarray(
+                observation.depth_images[key],
+                dtype=jnp.float32
+            )
             if depth.shape != (*image.shape[:-1], 1):
                 raise ValueError(f"Depth for {key} must have shape {(*image.shape[:-1], 1)}, got {depth.shape}")
         if image.shape[1:3] != image_resolution:

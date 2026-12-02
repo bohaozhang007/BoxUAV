@@ -137,17 +137,29 @@ class Normalize(DataTransformFn):
 
     def _normalize(self, x, stats: NormStats):
         # Normalize only dimensions covered by stats; leave progress and padding unchanged.
-        dim = min(x.shape[-1], stats.mean.shape[-1])
+        dim = min(
+            x.shape[-1],
+            stats.mean.shape[-1]
+        )
         normalized = (x[..., :dim] - stats.mean[..., :dim]) / (stats.std[..., :dim] + 1e-6)
-        return np.concatenate([normalized, x[..., dim:]], axis=-1)
+        return np.concatenate(
+            [normalized, x[..., dim:]],
+            axis=-1
+        )
 
     def _normalize_quantile(self, x, stats: NormStats):
         assert stats.q01 is not None
         assert stats.q99 is not None
-        dim = min(x.shape[-1], stats.q01.shape[-1])
+        dim = min(
+            x.shape[-1],
+            stats.q01.shape[-1]
+        )
         q01, q99 = stats.q01[..., :dim], stats.q99[..., :dim]
         normalized = (x[..., :dim] - q01) / (q99 - q01 + 1e-6) * 2.0 - 1.0
-        return np.concatenate([normalized, x[..., dim:]], axis=-1)
+        return np.concatenate(
+            [normalized, x[..., dim:]],
+            axis=-1
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -173,9 +185,15 @@ class Unnormalize(DataTransformFn):
         )
 
     def _unnormalize(self, x, stats: NormStats):
-        dim = min(x.shape[-1], stats.mean.shape[-1])
+        dim = min(
+            x.shape[-1],
+            stats.mean.shape[-1]
+        )
         unnormalized = x[..., :dim] * (stats.std[..., :dim] + 1e-6) + stats.mean[..., :dim]
-        return np.concatenate([unnormalized, x[..., dim:]], axis=-1)
+        return np.concatenate(
+            [unnormalized, x[..., dim:]],
+            axis=-1
+        )
 
     def _unnormalize_quantile(self, x, stats: NormStats):
         assert stats.q01 is not None
@@ -202,26 +220,55 @@ class ResizeImages(DataTransformFn):
             image = data["image"][image_key]
             height, width = image.shape[:2]
             # Match the integer rounding and centered padding used by resize_with_pad.
-            ratio = max(width / self.width, height / self.height)
+            ratio = max(
+                width / self.width,
+                height / self.height
+            )
             resized_height, resized_width = int(height / ratio), int(width / ratio)
             top, left = (self.height - resized_height) // 2, (self.width - resized_width) // 2
-            data["image"][image_key] = image_tools.resize_with_pad(image, self.height, self.width)
+            data["image"][image_key] = image_tools.resize_with_pad(
+                image,
+                self.height,
+                self.width
+            )
 
             if (box := data.get(box_key)) is not None:
-                scale = np.asarray([resized_width, resized_height] * 2, dtype=np.float32)
-                offset = np.asarray([left, top] * 2, dtype=np.float32)
-                size = np.asarray([self.width, self.height] * 2, dtype=np.float32)
-                data[box_key] = (np.asarray(box, dtype=np.float32) * scale + offset) / size
+                scale = np.asarray(
+                    [resized_width, resized_height] * 2,
+                    dtype=np.float32
+                )
+                offset = np.asarray(
+                    [left, top] * 2,
+                    dtype=np.float32
+                )
+                size = np.asarray(
+                    [self.width, self.height] * 2,
+                    dtype=np.float32
+                )
+                data[box_key] = (
+                    np.asarray(
+                        box,
+                        dtype=np.float32
+                    ) * scale + offset
+                ) / size
 
             if data.get("depth") is not None:
-                depth = np.asarray(data["depth"][image_key], dtype=np.float32)
+                depth = np.asarray(
+                    data["depth"][image_key],
+                    dtype=np.float32
+                )
                 if depth.shape != (height, width, 1):
                     raise ValueError(f"Depth for {image_key} must have shape {(height, width, 1)}, got {depth.shape}")
                 # PIL mode F preserves float log-depth; nearest avoids mixing invalid and valid depths.
                 resized_depth = Image.fromarray(depth[..., 0]).resize(
-                    (resized_width, resized_height), resample=Image.Resampling.NEAREST
+                    (resized_width, resized_height),
+                    resample=Image.Resampling.NEAREST
                 )
-                padded_depth = np.full((self.height, self.width, 1), -1.0, dtype=np.float32)
+                padded_depth = np.full(
+                    (self.height, self.width, 1),
+                    -1.0,
+                    dtype=np.float32
+                )
                 padded_depth[top : top + resized_height, left : left + resized_width, 0] = np.asarray(resized_depth)
                 data["depth"][image_key] = padded_depth
         return data

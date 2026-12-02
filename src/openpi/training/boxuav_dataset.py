@@ -26,24 +26,45 @@ def _read_episode(path: Path) -> _Episode:
         raise ValueError(f"{path}: frame indices must be consecutive and start at zero")
 
     # Use measured poses, rather than the planned action_to_next values.
-    position = np.asarray([frame["uav_position_cm"] for frame in frames], dtype=np.float64) * 0.01
-    yaw = np.deg2rad(np.asarray([frame["uav_rotation_pyr_deg"][1] for frame in frames], dtype=np.float64))
-    if position.shape != (length, 3) or not np.isfinite(position).all() or not np.isfinite(yaw).all():
+    position = np.asarray(
+        [frame["uav_position_cm"] for frame in frames],
+        dtype=np.float64
+    ) * 0.01
+    yaw = np.deg2rad(
+        np.asarray(
+            [frame["uav_rotation_pyr_deg"][1] for frame in frames],
+            dtype=np.float64
+        )
+    )
+    if (
+        position.shape != (length, 3) or
+        not np.isfinite(position).all() or
+        not np.isfinite(yaw).all()
+    ):
         raise ValueError(f"{path}: invalid measured positions or yaw")
 
     # PointUAV convention: state relative to the first position and first yaw, in meters/radians.
     relative_position = position - position[0]
     initial_cos, initial_sin = np.cos(yaw[0]), np.sin(yaw[0])
-    states = np.zeros((length, 4), dtype=np.float64)
+    states = np.zeros(
+        (length, 4),
+        dtype=np.float64
+    )
     states[:, 0] = initial_cos * relative_position[:, 0] + initial_sin * relative_position[:, 1]
     states[:, 1] = -initial_sin * relative_position[:, 0] + initial_cos * relative_position[:, 1]
     states[:, 2] = relative_position[:, 2]
     states[:, 3] = (yaw - yaw[0] + np.pi) % (2 * np.pi) - np.pi
 
     # Each action is expressed in that frame's yaw-local axes: forward, right, up.
-    displacement = np.diff(states[:, :3], axis=0)
+    displacement = np.diff(
+        states[:, :3],
+        axis=0
+    )
     cos_yaw, sin_yaw = np.cos(states[:-1, 3]), np.sin(states[:-1, 3])
-    actions = np.zeros((length, 5), dtype=np.float64)
+    actions = np.zeros(
+        (length, 5),
+        dtype=np.float64
+    )
     actions[:-1, 0] = cos_yaw * displacement[:, 0] + sin_yaw * displacement[:, 1]
     actions[:-1, 1] = -sin_yaw * displacement[:, 0] + cos_yaw * displacement[:, 1]
     actions[:-1, 2] = displacement[:, 2]
@@ -61,7 +82,10 @@ def _read_episode(path: Path) -> _Episode:
 
 def _read_rgb(path: Path) -> np.ndarray:
     with Image.open(path) as image:
-        return np.array(image.convert("RGB"), dtype=np.uint8)
+        return np.array(
+            image.convert("RGB"),
+            dtype=np.uint8
+        )
 
 
 def _read_depth(path: Path) -> np.ndarray:
@@ -69,14 +93,28 @@ def _read_depth(path: Path) -> np.ndarray:
         return data["depth_m"].astype(np.float32)
 
 
-def _read_box(path: Path, target_id: int) -> np.ndarray:
-    with gzip.open(path, "rt", encoding="utf-8") as file:
+def _read_box(
+    path: Path,
+    target_id: int
+) -> np.ndarray:
+    with gzip.open(
+        path,
+        "rt",
+        encoding="utf-8"
+    ) as file:
         annotations = json.load(file)["annotations"]
     boxes = [annotation["bbox"] for annotation in annotations if annotation["instance_id"] == target_id]
     if len(boxes) != 1:
         raise ValueError(f"{path}: expected one box for target instance {target_id}, got {len(boxes)}")
-    box = np.asarray(boxes[0], dtype=np.float32)
-    if box.shape != (4,) or not np.isfinite(box).all() or np.any(box[2:] <= 0):
+    box = np.asarray(
+        boxes[0],
+        dtype=np.float32
+    )
+    if (
+        box.shape != (4,) or
+        not np.isfinite(box).all() or
+        np.any(box[2:] <= 0)
+    ):
         raise ValueError(f"{path}: invalid target bbox {box}")
     box[2:] += box[:2]  # COCO pixel xywh -> pixel xyxy.
     return box
@@ -90,7 +128,13 @@ class BoxUAVDataset:
     RGB, depth in meters, and pixel xyxy boxes are returned at their original resolution.
     """
 
-    def __init__(self, data_dir: str | Path, action_horizon: int, *, use_depth: bool = True):
+    def __init__(
+        self,
+        data_dir: str | Path,
+        action_horizon: int,
+        *,
+        use_depth: bool = True
+    ):
         if action_horizon < 1:
             raise ValueError("action_horizon must be positive")
         data_dir = Path(data_dir).expanduser().resolve()
@@ -111,17 +155,26 @@ class BoxUAVDataset:
     def __len__(self) -> int:
         return len(self._index)
 
-    def get_state_and_actions(self, index: int) -> dict:
+    def get_state_and_actions(
+        self,
+        index: int
+    ) -> dict:
         """Get the training state/action chunk without reading images, depth, or masks."""
         episode_index, frame_index = self._index[index]
         episode = self._episodes[episode_index]
-        action_indices = np.minimum(frame_index + np.arange(self._action_horizon), len(episode.actions) - 1)
+        action_indices = np.minimum(
+            frame_index + np.arange(self._action_horizon),
+            len(episode.actions) - 1
+        )
         return {
             "state": episode.states[frame_index].copy(),
             "actions": episode.actions[action_indices],
         }
 
-    def __getitem__(self, index: int) -> dict:
+    def __getitem__(
+        self,
+        index: int
+    ) -> dict:
         episode_index, frame_index = self._index[index]
         episode = self._episodes[episode_index]
         reference, current = episode.frames[0], episode.frames[frame_index]
@@ -129,8 +182,14 @@ class BoxUAVDataset:
             **self.get_state_and_actions(index),
             "reference_rgb": _read_rgb(episode.path / reference["rgb"]),
             "current_rgb": _read_rgb(episode.path / current["rgb"]),
-            "reference_box": _read_box(episode.path / reference["mask"], episode.target_id),
-            "target_box": _read_box(episode.path / current["mask"], episode.target_id),
+            "reference_box": _read_box(
+                episode.path / reference["mask"],
+                episode.target_id
+            ),
+            "target_box": _read_box(
+                episode.path / current["mask"],
+                episode.target_id
+            ),
         }
         if self._use_depth:
             sample["reference_depth"] = _read_depth(episode.path / reference["depth"])

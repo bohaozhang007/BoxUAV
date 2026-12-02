@@ -149,7 +149,13 @@ def train_step(
     def loss_fn(
         model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
     ):
-        chunked_loss, metrics = model.compute_loss(rng, observation, actions, train=True, return_metrics=True)
+        chunked_loss, metrics = model.compute_loss(
+            rng,
+            observation,
+            actions,
+            train=True,
+            return_metrics=True
+        )
         return jnp.mean(chunked_loss), metrics
 
     train_rng = jax.random.fold_in(rng, state.step)
@@ -157,8 +163,15 @@ def train_step(
 
     # Filter out frozen params.
     diff_state = nnx.DiffState(0, config.trainable_filter)
-    (loss, metrics), grads = nnx.value_and_grad(loss_fn, argnums=diff_state, has_aux=True)(
-        model, train_rng, observation, actions
+    (loss, metrics), grads = nnx.value_and_grad(
+        loss_fn,
+        argnums=diff_state,
+        has_aux=True
+    )(
+        model,
+        train_rng,
+        observation,
+        actions
     )
 
     params = state.params.filter(config.trainable_filter)
@@ -197,11 +210,15 @@ def train_step(
 
 
 def _resolve_training_schedule(
-    config: _config.TrainConfig, data_loader: _data_loader.DataLoader
+    config: _config.TrainConfig,
+    data_loader: _data_loader.DataLoader
 ) -> _config.TrainConfig:
     if config.num_epochs is None:
         return config
-    if not isinstance(config.lr_schedule, _optimizer.CosineDecaySchedule):
+    if not isinstance(
+        config.lr_schedule,
+        _optimizer.CosineDecaySchedule
+    ):
         raise ValueError("Epoch-based training requires CosineDecaySchedule.")
 
     steps_per_epoch = data_loader.num_batches_per_epoch
@@ -213,13 +230,23 @@ def _resolve_training_schedule(
     config = dataclasses.replace(
         config,
         num_train_steps=num_train_steps,
-        lr_schedule=dataclasses.replace(config.lr_schedule, warmup_steps=warmup_steps, decay_steps=num_train_steps),
+        lr_schedule=dataclasses.replace(
+            config.lr_schedule,
+            warmup_steps=warmup_steps,
+            decay_steps=num_train_steps
+        ),
     )
     if config.save_every_epochs is not None:
         save_interval = steps_per_epoch * config.save_every_epochs
-        config = dataclasses.replace(config, save_interval=save_interval, keep_period=save_interval)
+        config = dataclasses.replace(
+            config,
+            save_interval=save_interval,
+            keep_period=save_interval
+        )
         logging.info(
-            "Saving and retaining checkpoints every %d steps (%d epochs).", save_interval, config.save_every_epochs
+            "Saving and retaining checkpoints every %d steps (%d epochs).",
+            save_interval,
+            config.save_every_epochs
         )
     logging.info(
         "Training schedule: %d epochs x %d steps = %d total steps; warmup=%d steps (%.1f%%).",
@@ -235,7 +262,10 @@ def _resolve_training_schedule(
 def _checkpoint_metadata(config: _config.TrainConfig) -> dict[str, Any]:
     return {
         "train_config": dataclasses.asdict(config),
-        "xla_flags": os.environ.get("XLA_FLAGS", ""),
+        "xla_flags": os.environ.get(
+            "XLA_FLAGS",
+            ""
+        ),
         "depth": {
             "enabled": config.model.use_depth,
             "clip_range_m": [config.data.depth_min, config.data.depth_max],
@@ -257,7 +287,10 @@ def main(config: _config.TrainConfig):
     logging.info(f"Running on: {platform.node()}")
 
     # Match PointUAV's workaround for the Triton GEMM illegal memory access on this JAX/CUDA stack.
-    flags = os.environ.get("XLA_FLAGS", "")
+    flags = os.environ.get(
+        "XLA_FLAGS",
+        ""
+    )
     if "--xla_gpu_enable_triton_gemm" not in flags:
         os.environ["XLA_FLAGS"] = f"{flags} --xla_gpu_enable_triton_gemm=false".strip()
         logging.info("Disabling XLA Triton GEMM; leaving other XLA options unchanged.")
@@ -281,7 +314,10 @@ def main(config: _config.TrainConfig):
         sharding=data_sharding,
         shuffle=True,
     )
-    config = _resolve_training_schedule(config, data_loader)
+    config = _resolve_training_schedule(
+        config,
+        data_loader
+    )
     checkpoint_metadata = _checkpoint_metadata(config)
 
     checkpoint_manager, resuming = _checkpoints.initialize_checkpoint_dir(
@@ -342,7 +378,11 @@ def main(config: _config.TrainConfig):
         completed_steps = step + 1
         if completed_steps % config.save_interval == 0 or completed_steps == config.num_train_steps:
             _checkpoints.save_state(
-                checkpoint_manager, train_state, data_loader, completed_steps, metadata=checkpoint_metadata
+                checkpoint_manager,
+                train_state,
+                data_loader,
+                completed_steps,
+                metadata=checkpoint_metadata
             )
 
     logging.info("Waiting for checkpoint manager to finish")

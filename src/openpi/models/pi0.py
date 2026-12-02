@@ -98,12 +98,36 @@ class Pi0(_model.BaseModel):
         self.PaliGemma = nnx.Dict(llm=llm, img=img)
         # Separate two-token encoders for the reference box and the predicted current box.
         width = paligemma_config.width
-        self.ref_encoder_in = nnx.Linear(4, 1024, rngs=rngs)
-        self.ref_encoder_out = nnx.Linear(1024, 2 * width, rngs=rngs)
-        self.pred_encoder_in = nnx.Linear(4, 1024, rngs=rngs)
-        self.pred_encoder_out = nnx.Linear(1024, 2 * width, rngs=rngs)
-        self.bbox_head_in = nnx.Linear(3 * width, 1024, rngs=rngs)
-        self.bbox_head_out = nnx.Linear(1024, 4, rngs=rngs)
+        self.ref_encoder_in = nnx.Linear(
+            4,
+            1024,
+            rngs=rngs
+        )
+        self.ref_encoder_out = nnx.Linear(
+            1024,
+            2 * width,
+            rngs=rngs
+        )
+        self.pred_encoder_in = nnx.Linear(
+            4,
+            1024,
+            rngs=rngs
+        )
+        self.pred_encoder_out = nnx.Linear(
+            1024,
+            2 * width,
+            rngs=rngs
+        )
+        self.bbox_head_in = nnx.Linear(
+            3 * width,
+            1024,
+            rngs=rngs
+        )
+        self.bbox_head_out = nnx.Linear(
+            1024,
+            4,
+            rngs=rngs
+        )
         self.action_in_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
         if config.pi05:
             self.time_mlp_in = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
@@ -119,7 +143,8 @@ class Pi0(_model.BaseModel):
 
     @at.typecheck
     def embed_prefix(
-        self, obs: _model.Observation
+        self,
+        obs: _model.Observation
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
         at.Bool[at.Array, "b s"],
@@ -133,8 +158,15 @@ class Pi0(_model.BaseModel):
         # embed images
         for name in _model.IMAGE_KEYS:
             depth_image = obs.depth_images[name] if self.use_depth and obs.depth_images is not None else None
-            image_tokens, _ = self.PaliGemma.img(obs.images[name], depth_image=depth_image, train=False)
-            image_features[name] = jnp.mean(image_tokens.astype(jnp.float32), axis=1)
+            image_tokens, _ = self.PaliGemma.img(
+                obs.images[name],
+                depth_image=depth_image,
+                train=False
+            )
+            image_features[name] = jnp.mean(
+                image_tokens.astype(jnp.float32),
+                axis=1
+            )
 
             tokens.append(image_tokens)
             input_mask.append(
@@ -149,27 +181,61 @@ class Pi0(_model.BaseModel):
 
         # PointUAV fixed random Fourier encoding, applied to the two normalized box corners.
         batch_size, width = image_features["reference_rgb"].shape
-        coordinates = 2 * obs.reference_box.astype(jnp.float32).reshape(batch_size, 2, 2) - 1
+        coordinates = 2 * obs.reference_box.astype(jnp.float32).reshape(
+            batch_size,
+            2,
+            2
+        ) - 1
         # Reconstruct the same matrix from PointUAV's fixed seed; it is not a trainable parameter.
-        matrix = jax.random.normal(jax.random.key(42), (2, width // 4))
+        matrix = jax.random.normal(
+            jax.random.key(42),
+            (2, width // 4)
+        )
         angles = 2 * jnp.pi * (coordinates @ matrix)
-        reference_encoding = jnp.concatenate([jnp.sin(angles), jnp.cos(angles)], axis=-1).reshape(batch_size, width)
+        reference_encoding = jnp.concatenate(
+            [jnp.sin(angles), jnp.cos(angles)],
+            axis=-1
+        ).reshape(
+            batch_size,
+            width
+        )
         bbox_features = jnp.concatenate(
-            [image_features["reference_rgb"], reference_encoding, image_features["current_rgb"]], axis=-1
+            [image_features["reference_rgb"], reference_encoding, image_features["current_rgb"]],
+            axis=-1
         )
         # DETR-style normalized cxcywh, converted to xyxy for supervision and box tokens.
         box_cxcywh = jax.nn.sigmoid(self.bbox_head_out(nnx.gelu(self.bbox_head_in(bbox_features))))
         center, size = box_cxcywh[..., :2], box_cxcywh[..., 2:]
-        predicted_box = jnp.concatenate([center - size / 2, center + size / 2], axis=-1)
+        predicted_box = jnp.concatenate(
+            [center - size / 2, center + size / 2],
+            axis=-1
+        )
 
         reference_tokens = self.ref_encoder_out(nnx.gelu(self.ref_encoder_in(obs.reference_box)))
         # Keep the prediction attached so the action loss also trains the bbox head.
         predicted_tokens = self.pred_encoder_out(nnx.gelu(self.pred_encoder_in(predicted_box)))
         box_tokens = jnp.concatenate(
-            [reference_tokens.reshape(batch_size, 2, width), predicted_tokens.reshape(batch_size, 2, width)], axis=1
+            [
+                reference_tokens.reshape(
+                    batch_size,
+                    2,
+                    width
+                ),
+                predicted_tokens.reshape(
+                    batch_size,
+                    2,
+                    width
+                )
+            ],
+            axis=1
         )
         tokens.append(box_tokens.astype(image_tokens.dtype))
-        input_mask.append(jnp.ones((batch_size, 4), dtype=jnp.bool_))
+        input_mask.append(
+            jnp.ones(
+                (batch_size, 4),
+                dtype=jnp.bool_
+            )
+        )
         ar_mask += [False] * 4
 
         # add language (aka tokenized inputs)
@@ -268,8 +334,14 @@ class Pi0(_model.BaseModel):
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
         squared_error = jnp.square(v_t - u_t)
-        action_loss = jnp.mean(squared_error, axis=-1)
-        box_loss = jnp.mean(jnp.abs(predicted_box - observation.target_box), axis=-1)
+        action_loss = jnp.mean(
+            squared_error,
+            axis=-1
+        )
+        box_loss = jnp.mean(
+            jnp.abs(predicted_box - observation.target_box),
+            axis=-1
+        )
         loss = action_loss + 0.1 * box_loss[:, None]
         if return_metrics:
             # Diagnostic means only; the objective still averages all padded action dimensions.

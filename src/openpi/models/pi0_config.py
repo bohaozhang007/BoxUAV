@@ -67,17 +67,32 @@ class Pi0Config(_model.BaseModelConfig):
         image_keys = ("reference_rgb", "current_rgb")
         image_spec = jax.ShapeDtypeStruct([batch_size, *_model.IMAGE_RESOLUTION, 3], jnp.float32)
         image_mask_spec = jax.ShapeDtypeStruct([batch_size], jnp.bool_)
-        depth_spec = jax.ShapeDtypeStruct([batch_size, *_model.IMAGE_RESOLUTION, 1], jnp.float32)
-        box_spec = jax.ShapeDtypeStruct([batch_size, 4], jnp.float32)
+        depth_spec = jax.ShapeDtypeStruct(
+            [batch_size, *_model.IMAGE_RESOLUTION, 1],
+            jnp.float32
+        )
+        box_spec = jax.ShapeDtypeStruct(
+            [batch_size, 4],
+            jnp.float32
+        )
 
         with at.disable_typechecking():
             observation_spec = _model.Observation(
-                images=dict.fromkeys(image_keys, image_spec),
-                image_masks=dict.fromkeys(image_keys, image_mask_spec),
+                images=dict.fromkeys(
+                    image_keys,
+                    image_spec
+                ),
+                image_masks=dict.fromkeys(
+                    image_keys,
+                    image_mask_spec
+                ),
                 state=jax.ShapeDtypeStruct([batch_size, self.action_dim], jnp.float32),
                 tokenized_prompt=jax.ShapeDtypeStruct([batch_size, self.max_token_len], jnp.int32),
                 tokenized_prompt_mask=jax.ShapeDtypeStruct([batch_size, self.max_token_len], bool),
-                depth_images=dict.fromkeys(image_keys, depth_spec) if self.use_depth else None,
+                depth_images=dict.fromkeys(
+                    image_keys,
+                    depth_spec
+                ) if self.use_depth else None,
                 reference_box=box_spec,
                 target_box=box_spec,
             )

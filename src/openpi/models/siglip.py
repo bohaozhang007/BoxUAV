@@ -205,7 +205,13 @@ class _Module(nn.Module):
     dtype_mm: str = "float32"
 
     @nn.compact
-    def __call__(self, image, *, depth_image=None, train=False):
+    def __call__(
+        self,
+        image,
+        *,
+        depth_image=None,
+        train=False
+    ):
         """Encode RGB, optionally fused with aligned single-channel log-depth."""
         out = {}
 
@@ -224,7 +230,10 @@ class _Module(nn.Module):
         )(image)
 
         if depth_image is not None:
-            depth_image = jnp.asarray(depth_image, jnp.float32)
+            depth_image = jnp.asarray(
+                depth_image,
+                jnp.float32
+            )
             if depth_image.shape != (*image.shape[:-1], 1):
                 raise ValueError(f"Expected aligned depth with shape {(*image.shape[:-1], 1)}, got {depth_image.shape}")
             # Match RGB patch extraction; zero initialization preserves the pretrained RGB features.
