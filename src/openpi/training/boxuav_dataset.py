@@ -62,14 +62,13 @@ def _read_episode(path: Path) -> _Episode:
     )
     cos_yaw, sin_yaw = np.cos(states[:-1, 3]), np.sin(states[:-1, 3])
     actions = np.zeros(
-        (length, 5),
+        (length, 4),
         dtype=np.float64
     )
     actions[:-1, 0] = cos_yaw * displacement[:, 0] + sin_yaw * displacement[:, 1]
     actions[:-1, 1] = -sin_yaw * displacement[:, 0] + cos_yaw * displacement[:, 1]
     actions[:-1, 2] = displacement[:, 2]
     actions[:-1, 3] = (np.diff(states[:, 3]) + np.pi) % (2 * np.pi) - np.pi
-    actions[:, 4] = np.arange(length) / (length - 1)
 
     return _Episode(
         path=path,
@@ -123,8 +122,8 @@ def _read_box(
 class BoxUAVDataset:
     """Read demo1-3k samples before BoxUAVInputs; every frame is a training sample.
 
-    Actions are [dx_body, dy_body, dz_body, dyaw, progress], in meters/radians.
-    The terminal action is [0, 0, 0, 0, 1]; chunk padding repeats it and remains supervised.
+    Actions are [dx_body, dy_body, dz_body, dyaw], in meters/radians.
+    The terminal action is [0, 0, 0, 0]; chunk padding repeats it and remains supervised.
     RGB, depth in meters, and pixel xyxy boxes are returned at their original resolution.
     """
 

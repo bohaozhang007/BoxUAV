@@ -272,13 +272,12 @@ def _checkpoint_metadata(config: _config.TrainConfig) -> dict[str, Any]:
             "encoding": "log-depth scaled to [-1, 1]; invalid values replaced by depth_max",
         },
         "actions": {
-            "names": ["dx_body", "dy_body", "dz_body", "dyaw", "progress"],
-            "units": ["m", "m", "m", "rad", "unitless"],
+            "names": ["dx_body", "dy_body", "dz_body", "dyaw"],
+            "units": ["m", "m", "m", "rad"],
             "frame": "current-frame yaw-local axes: forward, right, up",
-            "terminal": [0, 0, 0, 0, 1],
+            "terminal": [0, 0, 0, 0],
             "padding": "repeat terminal action; padding remains supervised",
         },
-        "progress": {"definition": "frame_index / (episode_length - 1)", "range": [0, 1], "normalized": False},
     }
 
 

@@ -56,7 +56,7 @@ class CheckpointWeightLoader(WeightLoader):
             params,
             missing_regex=(
                 r".*lora.*|PaliGemma/img/depth_embedding/.*"
-                r"|(ref_encoder|pred_encoder|bbox_head)_(in|out)/.*"
+                r"|(ref_encoder|current_encoder)_(in|out)/.*"
             ),
         )
 

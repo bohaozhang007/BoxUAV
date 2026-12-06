@@ -32,7 +32,7 @@ def _parse_image(image) -> np.ndarray:
     return image
 
 
-def _draw_reference_box(
+def _draw_box(
     image: np.ndarray,
     box: np.ndarray
 ) -> np.ndarray:
@@ -82,11 +82,11 @@ def _draw_reference_box(
 class BoxUAVInputs(transforms.DataTransformFn):
     """Convert one raw sample for training or inference, before ResizeImages.
 
-    Inputs: reference_rgb/current_rgb, reference_box in pixel xyxy, and state
+    Inputs: reference_rgb/current_rgb, reference_box/target_box in pixel xyxy, and state
     [x, y, z, yaw] relative to the initial pose, in meters and radians.
     With depth enabled, reference_depth/current_depth contain aligned meters in HW or HW1 layout.
-    Training also supplies target_box in pixel xyxy and actions [H, 5]:
-    [dx_body, dy_body, dz_body, dyaw, progress], in meters, radians, and [0, 1].
+    Both boxes are required at training and inference. Training also supplies actions [H, 4]:
+    [dx_body, dy_body, dz_body, dyaw], in meters and radians.
     """
 
     use_depth: bool = True
@@ -102,13 +102,14 @@ class BoxUAVInputs(transforms.DataTransformFn):
         data: dict
     ) -> dict:
         images = {key: _parse_image(data[key]) for key in ("reference_rgb", "current_rgb")}
-        images["reference_rgb"] = _draw_reference_box(
-            images["reference_rgb"],
-            np.asarray(
-                data["reference_box"],
-                dtype=np.float32
+        for image_key, box_key in (("reference_rgb", "reference_box"), ("current_rgb", "target_box")):
+            images[image_key] = _draw_box(
+                images[image_key],
+                np.asarray(
+                    data[box_key],
+                    dtype=np.float32
+                )
             )
-        )
         inputs = {
             "image": images,
             "image_mask": dict.fromkeys(
@@ -124,15 +125,14 @@ class BoxUAVInputs(transforms.DataTransformFn):
 
         # ResizeImages will subsequently update these normalized boxes for its padding.
         for image_key, box_key in (("reference_rgb", "reference_box"), ("current_rgb", "target_box")):
-            if data.get(box_key) is not None:
-                height, width = images[image_key].shape[:2]
-                inputs[box_key] = np.asarray(
-                    data[box_key],
-                    dtype=np.float32
-                ) / np.asarray(
-                    [width, height] * 2,
-                    dtype=np.float32
-                )
+            height, width = images[image_key].shape[:2]
+            inputs[box_key] = np.asarray(
+                data[box_key],
+                dtype=np.float32
+            ) / np.asarray(
+                [width, height] * 2,
+                dtype=np.float32
+            )
 
         if self.use_depth:
             inputs["depth"] = {}
@@ -175,5 +175,5 @@ class BoxUAVOutputs(transforms.DataTransformFn):
         self,
         data: dict
     ) -> dict:
-        # Drop model padding; retain dx, dy, dz, dyaw, and continuous progress.
-        return {"actions": np.asarray(data["actions"][..., :5])}
+        # Drop model padding; retain dx, dy, dz, and dyaw.
+        return {"actions": np.asarray(data["actions"][..., :4])}

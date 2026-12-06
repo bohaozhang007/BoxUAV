@@ -136,7 +136,7 @@ class Normalize(DataTransformFn):
         )
 
     def _normalize(self, x, stats: NormStats):
-        # Normalize only dimensions covered by stats; leave progress and padding unchanged.
+        # Normalize only dimensions covered by stats; leave padding unchanged.
         dim = min(
             x.shape[-1],
             stats.mean.shape[-1]

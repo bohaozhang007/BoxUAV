@@ -118,7 +118,7 @@ def compute_boxuav_stats(
     ):
         samples = [dataset.get_state_and_actions(int(index)) for index in indices[start : start + config.batch_size]]
         for key, running_stats in stats.items():
-            # State: x/y/z/yaw. Actions: dx/dy/dz/dyaw. Progress is not normalized.
+            # State: x/y/z/yaw. Actions: dx/dy/dz/dyaw.
             values = np.stack([sample[key][..., :4] for sample in samples]).astype(np.float64)
             running_stats.update(values)
 
@@ -129,7 +129,7 @@ def compute_boxuav_stats(
     )
     print(
         f"Wrote stats for {len(indices)} states and {len(indices) * config.model.action_horizon} action targets "
-        f"(including terminal padding) to {output_path / 'norm_stats.json'}. Progress is unchanged."
+        f"(including terminal padding) to {output_path / 'norm_stats.json'}."
     )
 
 

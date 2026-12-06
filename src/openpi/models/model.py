@@ -70,7 +70,7 @@ IMAGE_RESOLUTION = (224, 224)
 #         "current_rgb": float32[*b, h, w, 1],
 #     },
 #     "reference_box": float32[*b, 4],  # Required, valid first-frame xyxy box
-#     "target_box": float32[*b, 4],  # Valid current-frame ground truth for training; omitted at inference
+#     "target_box": float32[*b, 4],  # Required current-frame input box for training and inference
 #     # Both boxes use [0, 1] coordinates on the resized/padded model input images.
 #
 #      # Actions data.
@@ -99,6 +99,8 @@ class Observation(Generic[ArrayT]):
     state: at.Float[ArrayT, "*b s"]
     # Valid first-frame reference box; always required, with no validity bit.
     reference_box: at.Float[ArrayT, "*b 4"]
+    # Valid current-frame input box; required for both training and inference.
+    target_box: at.Float[ArrayT, "*b 4"]
 
     # Tokenized prompt.
     tokenized_prompt: at.Int[ArrayT, "*b l"] | None = None
@@ -114,9 +116,6 @@ class Observation(Generic[ArrayT]):
 
     # BoxUAV: aligned, normalized log-depth; no uint8 RGB conversion is applied.
     depth_images: dict[str, at.Float[ArrayT, "*b h w 1"]] | None = None
-    # Current-frame ground truth is supervision only, never an input to the prefix.
-    # Valid for every training sample; omitted at inference.
-    target_box: at.Float[ArrayT, "*b 4"] | None = None
 
     @classmethod
     def from_dict(cls, data: at.PyTree[ArrayT]) -> "Observation[ArrayT]":
@@ -140,7 +139,7 @@ class Observation(Generic[ArrayT]):
             token_loss_mask=data.get("token_loss_mask"),
             depth_images=data.get("depth"),
             reference_box=data["reference_box"],
-            target_box=data.get("target_box"),
+            target_box=data["target_box"],
         )
 
     def to_dict(self) -> at.PyTree[ArrayT]:
@@ -149,9 +148,8 @@ class Observation(Generic[ArrayT]):
         result["image"] = result.pop("images")
         result["image_mask"] = result.pop("image_masks")
         result["depth"] = result.pop("depth_images")
-        for key in ("depth", "target_box"):
-            if result[key] is None:
-                result.pop(key)
+        if result["depth"] is None:
+            result.pop("depth")
         return result
 
 
