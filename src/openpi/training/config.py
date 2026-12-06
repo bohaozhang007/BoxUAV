@@ -255,6 +255,7 @@ class BoxUAVDataConfig(DataConfigFactory):
                 inputs=[
                     boxuav_policy.BoxUAVInputs(
                         use_depth=model_config.use_depth,
+                        depth_only=model_config.depth_only,
                         depth_min=self.depth_min,
                         depth_max=self.depth_max,
                     )

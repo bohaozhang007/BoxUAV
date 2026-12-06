@@ -268,6 +268,7 @@ def _checkpoint_metadata(config: _config.TrainConfig) -> dict[str, Any]:
         ),
         "depth": {
             "enabled": config.model.use_depth,
+            "depth_only": config.model.depth_only,
             "clip_range_m": [config.data.depth_min, config.data.depth_max],
             "encoding": "log-depth scaled to [-1, 1]; invalid values replaced by depth_max",
         },

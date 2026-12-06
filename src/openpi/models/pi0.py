@@ -63,11 +63,63 @@ def posemb_sincos(
     return jnp.concatenate([jnp.sin(sinusoid_input), jnp.cos(sinusoid_input)], axis=-1)
 
 
+def pool_box_feature(
+    features: at.Float[at.Array, "b h w d"],
+    box: at.Float[at.Array, "b 4"]
+) -> at.Float[at.Array, "b 1 d"]:
+    """Average patch features by overlap area with a normalized xyxy box."""
+    _, height, width, _ = features.shape
+    box = box.astype(jnp.float32)
+    x_edges = jnp.arange(width + 1) / width
+    y_edges = jnp.arange(height + 1) / height
+    overlap_x = jnp.maximum(
+        jnp.minimum(
+            box[:, 2:3],
+            x_edges[None, 1:]
+        ) - jnp.maximum(
+            box[:, 0:1],
+            x_edges[None, :-1]
+        ),
+        0.0
+    )
+    overlap_y = jnp.maximum(
+        jnp.minimum(
+            box[:, 3:4],
+            y_edges[None, 1:]
+        ) - jnp.maximum(
+            box[:, 1:2],
+            y_edges[None, :-1]
+        ),
+        0.0
+    )
+    weights = overlap_y[:, :, None] * overlap_x[:, None, :]
+    area = jnp.sum(
+        weights,
+        axis=(1, 2),
+        keepdims=True
+    )
+    weights = weights / jnp.where(
+        area > 0,
+        area,
+        1.0
+    )
+    pooled = jnp.einsum(
+        "bhw,bhwd->bd",
+        weights,
+        features.astype(jnp.float32)
+    )
+    return pooled[:, None, :].astype(features.dtype)
+
+
 class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
         self.use_depth = config.use_depth
+        self.depth_only = config.depth_only
+        self.rgb_roi_grid_size = config.rgb_roi_grid_size
+        if self.rgb_roi_grid_size not in (0, 1):
+            raise ValueError("RGB ROI pooling currently supports only rgb_roi_grid_size=0 or 1.")
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
         # TODO: rewrite gemma in NNX. For now, use bridge.
@@ -89,8 +141,11 @@ class Pi0(_model.BaseModel):
             )
         )
         fake_obs = config.fake_obs()
+        fake_image = fake_obs.images["reference_rgb"]
+        if self.depth_only and not self.rgb_roi_grid_size:
+            fake_image = None
         img.lazy_init(
-            fake_obs.images["reference_rgb"],
+            fake_image,
             depth_image=fake_obs.depth_images["reference_rgb"] if self.use_depth else None,
             train=False,
             rngs=rngs,
@@ -143,11 +198,18 @@ class Pi0(_model.BaseModel):
         input_mask = []
         ar_mask = []
         tokens = []
+        roi_tokens = []
+        roi_masks = []
         # embed images
         for name in _model.IMAGE_KEYS:
+            image = obs.images[name]
             depth_image = obs.depth_images[name] if self.use_depth and obs.depth_images is not None else None
-            image_tokens, _ = self.PaliGemma.img(
-                obs.images[name],
+            if self.depth_only:
+                if depth_image is None:
+                    raise ValueError("depth_only requires both reference and current depth images.")
+                image = None
+            image_tokens, image_features = self.PaliGemma.img(
+                image,
                 depth_image=depth_image,
                 train=False
             )
@@ -161,6 +223,21 @@ class Pi0(_model.BaseModel):
             )
             # image tokens attend to each other
             ar_mask += [False] * image_tokens.shape[1]
+            if self.rgb_roi_grid_size:
+                # Setting 4 encodes RGB separately; setting 5 reuses the fused features above.
+                if self.depth_only:
+                    _, image_features = self.PaliGemma.img(
+                        obs.images[name],
+                        train=False
+                    )
+                box = obs.reference_box if name == "reference_rgb" else obs.target_box
+                roi_tokens.append(
+                    pool_box_feature(
+                        image_features["logits_2d"],
+                        box
+                    ).astype(image_tokens.dtype)
+                )
+                roi_masks.append(obs.image_masks[name][:, None])
 
         batch_size, _, width = image_tokens.shape
         reference_tokens = self.ref_encoder_out(nnx.gelu(self.ref_encoder_in(obs.reference_box)))
@@ -188,6 +265,11 @@ class Pi0(_model.BaseModel):
             )
         )
         ar_mask += [False] * 4
+
+        # Reference target token, then current target token, after the box encodings.
+        tokens.extend(roi_tokens)
+        input_mask.extend(roi_masks)
+        ar_mask += [False] * len(roi_tokens)
 
         # add language (aka tokenized inputs)
         if obs.tokenized_prompt is not None:

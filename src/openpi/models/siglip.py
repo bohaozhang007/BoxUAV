@@ -212,33 +212,45 @@ class _Module(nn.Module):
         depth_image=None,
         train=False
     ):
-        """Encode RGB, optionally fused with aligned single-channel log-depth."""
+        """Encode RGB, depth, or their patch sum with separate three-channel convolutions.
+
+        Pass image=None for depth alone. Depth arrives as single-channel normalized log-depth.
+        """
         out = {}
 
         # Kevin edit: do patch extraction and posemb in float32,
         # because I feel like it's a bit safer.
-        image = jnp.asarray(image, jnp.float32)
-
-        # Patch extraction
-        x = nn.Conv(
-            self.width,
-            self.patch_size,
-            strides=self.patch_size,
-            padding="VALID",
-            name="embedding",
-            dtype=jnp.float32,
-        )(image)
+        x = None
+        if image is not None:
+            image = jnp.asarray(
+                image,
+                jnp.float32
+            )
+            x = nn.Conv(
+                self.width,
+                self.patch_size,
+                strides=self.patch_size,
+                padding="VALID",
+                name="embedding",
+                dtype=jnp.float32,
+            )(image)
 
         if depth_image is not None:
             depth_image = jnp.asarray(
                 depth_image,
                 jnp.float32
             )
-            if depth_image.shape != (*image.shape[:-1], 1):
+            if depth_image.ndim != 4 or depth_image.shape[-1] != 1:
+                raise ValueError(f"Expected single-channel depth with shape [B, H, W, 1], got {depth_image.shape}")
+            if image is not None and depth_image.shape != (*image.shape[:-1], 1):
                 raise ValueError(f"Expected aligned depth with shape {(*image.shape[:-1], 1)}, got {depth_image.shape}")
-            # Match RGB patch extraction; zero initialization preserves the pretrained RGB features.
-            # Fuse before positional encoding so depth adds no visual tokens.
-            x = x + nn.Conv(
+            depth_image = jnp.repeat(
+                depth_image,
+                3,
+                axis=-1
+            )
+            # Keep modality-specific convolutions; share positional encoding and the Transformer below.
+            depth_tokens = nn.Conv(
                 self.width,
                 self.patch_size,
                 strides=self.patch_size,
@@ -248,6 +260,9 @@ class _Module(nn.Module):
                 name="depth_embedding",
                 dtype=jnp.float32,
             )(depth_image)
+            x = depth_tokens if x is None else x + depth_tokens
+        if x is None:
+            raise ValueError("At least one of image or depth_image must be provided.")
         out["stem"] = x
 
         n, h, w, c = x.shape

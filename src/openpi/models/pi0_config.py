@@ -31,12 +31,24 @@ class Pi0Config(_model.BaseModelConfig):
     pi05: bool = True
     # Include aligned single-channel log-depth in the input specification.
     use_depth: bool = True
+    # Use depth for full-frame tokens: repeat log-depth to three channels through its own convolution.
+    # RGB and depth convolutions share the SigLIP Transformer.
+    depth_only: bool = False
+    # Add one target-region token per frame after the box tokens; 0 disables, 1 enables.
+    # With depth_only=True use separate RGB features (setting 4); otherwise use fused features (setting 5).
+    rgb_roi_grid_size: int = 0
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
 
     pytorch_compile_mode: str | None = "max-autotune"
 
     def __post_init__(self):
+        if self.depth_only and not self.use_depth:
+            raise ValueError("depth_only requires use_depth=True.")
+        if self.rgb_roi_grid_size not in (0, 1):
+            raise ValueError("RGB ROI pooling currently supports only rgb_roi_grid_size=0 or 1.")
+        if self.rgb_roi_grid_size > 0 and not self.use_depth:
+            raise ValueError("Target-region tokens require use_depth=True for settings 4 and 5.")
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:

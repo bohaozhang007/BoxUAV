@@ -90,10 +90,13 @@ class BoxUAVInputs(transforms.DataTransformFn):
     """
 
     use_depth: bool = True
+    depth_only: bool = False
     depth_min: float = 0.1
     depth_max: float = 30.0
 
     def __post_init__(self):
+        if self.depth_only and not self.use_depth:
+            raise ValueError("depth_only requires use_depth=True.")
         if not 0 < self.depth_min < self.depth_max < np.inf:
             raise ValueError("Depth clipping requires 0 < depth_min < depth_max < infinity.")
 
@@ -103,13 +106,14 @@ class BoxUAVInputs(transforms.DataTransformFn):
     ) -> dict:
         images = {key: _parse_image(data[key]) for key in ("reference_rgb", "current_rgb")}
         for image_key, box_key in (("reference_rgb", "reference_box"), ("current_rgb", "target_box")):
-            images[image_key] = _draw_box(
-                images[image_key],
-                np.asarray(
-                    data[box_key],
-                    dtype=np.float32
+            if not self.depth_only:
+                images[image_key] = _draw_box(
+                    images[image_key],
+                    np.asarray(
+                        data[box_key],
+                        dtype=np.float32
+                    )
                 )
-            )
         inputs = {
             "image": images,
             "image_mask": dict.fromkeys(

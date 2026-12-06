@@ -47,15 +47,35 @@ class CheckpointWeightLoader(WeightLoader):
 
     params_path: str
 
-    def load(self, params: at.Params) -> at.Params:
+    def load(
+        self,
+        params: at.Params
+    ) -> at.Params:
         # We are loading np.ndarray and relying on the training code to properly convert and shard the params.
-        loaded_params = _model.restore_params(download.maybe_download(self.params_path), restore_type=np.ndarray)
+        loaded_params = _model.restore_params(
+            download.maybe_download(self.params_path),
+            restore_type=np.ndarray
+        )
+        reference_img = params["PaliGemma"]["img"]
+        loaded_img = loaded_params["PaliGemma"]["img"]
+        if "depth_embedding" in reference_img:
+            # Initialize a new depth convolution from RGB; preserve trained depth weights when present.
+            if "depth_embedding" not in loaded_img:
+                loaded_img["depth_embedding"] = {
+                    name: value.copy() for name, value in loaded_img["embedding"].items()
+                }
+            for name, reference in reference_img["depth_embedding"].items():
+                loaded = loaded_img["depth_embedding"][name]
+                if loaded.shape != reference.shape:
+                    raise ValueError(
+                        f"Depth embedding {name} shape mismatch: checkpoint {loaded.shape}, model {reference.shape}."
+                    )
         # Keep initialization for LoRA and BoxUAV layers absent from the pretrained checkpoint.
         return _merge_params(
             loaded_params,
             params,
             missing_regex=(
-                r".*lora.*|PaliGemma/img/depth_embedding/.*"
+                r".*lora.*"
                 r"|(ref_encoder|current_encoder)_(in|out)/.*"
             ),
         )
