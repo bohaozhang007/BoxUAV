@@ -1,0 +1,149 @@
+"""Run Gym3600 episodes serially with python -m examples.boxuav.evaluate."""
+
+import argparse
+from collections import Counter
+from importlib import import_module
+from itertools import groupby
+import json
+from operator import attrgetter
+from pathlib import Path
+
+from acquisition.bootstrap import ROOT
+from openpi_client.boxuav_depth import GymDepth
+from openpi_client.boxuav_http_client import DEFAULT_SERVER_URL
+
+from .gym3600_simulator import Gym3600Simulator
+from .gym3600_tasks import load_val_split
+from .rollout import run_episode
+
+
+def _first_frame_box(
+    rgb,
+    first_box
+):
+    return first_box
+
+
+def _write_json(
+    path: Path,
+    value: dict
+):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(
+        value,
+        indent=2,
+        allow_nan=False
+    ) + "\n")
+    temporary.replace(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--val-split",
+        type=Path,
+        default=ROOT / "outputs/complete/gym3600_bolts_balls_20261205_val400.zip"
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="New directory for this evaluation run"
+    )
+    parser.add_argument(
+        "--box-provider",
+        metavar="MODULE",
+        help="Local module providing get_box(rgb, first_box) in pixel xyxy. "
+             "With --max-steps 1, omit it to use the annotated first box."
+    )
+    parser.add_argument(
+        "--server-url",
+        default=DEFAULT_SERVER_URL
+    )
+    parser.add_argument(
+        "--depth-weights",
+        type=Path,
+        help="Defaults to the YOLO26n-depth weights in the Gym3600 dataset"
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        help="Run only the first N episodes in manifest order"
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=100
+    )
+    args = parser.parse_args()
+    if args.max_steps < 1 or (args.limit is not None and args.limit < 1):
+        parser.error("--limit and --max-steps must be positive")
+    get_box = _first_frame_box
+    if args.box_provider:
+        get_box = import_module(args.box_provider).get_box
+    elif args.max_steps > 1:
+        parser.error("--box-provider is required for multi-step evaluation")
+    configs, tasks = load_val_split(args.val_split)
+    tasks = tasks[:args.limit]
+    if not tasks:
+        parser.error("The validation split contains no episodes")
+    weights = args.depth_weights or tasks[0].episode_dir.parents[2] / "depth_yolo26n/yolo26n-depth.pt"
+    depth = None
+
+    def predict_depth_mm(rgb):
+        nonlocal depth
+        if depth is None:
+            depth = GymDepth(weights)
+        return depth.predict_mm(rgb)
+
+    output = args.output.resolve()
+    output.mkdir(parents=True)
+    episodes = output / "episodes"
+    episodes.mkdir()
+    successes = 0
+    stops = Counter()
+    for family, group in groupby(
+        tasks,
+        key=attrgetter("family")
+    ):
+        config = configs[family]
+        # UnrealCV caches the scene assets per port. Keep each family on its own eval port.
+        config["runtime"]["base_port"] = {"bolts": 10560, "balls": 10561}[family]
+        with Gym3600Simulator(
+            config,
+            output / family
+        ) as sim:
+            for task in group:
+                result = run_episode(
+                    sim,
+                    task,
+                    get_box,
+                    predict_depth_mm=predict_depth_mm,
+                    server_url=args.server_url,
+                    max_steps=args.max_steps
+                )
+                _write_json(
+                    episodes / f"{task.episode_id}.json",
+                    result
+                )
+                successes += int(result["success"])
+                stops[result["stop_reason"]] += 1
+                print(
+                    f"[{stops.total()}/{len(tasks)}] {task.episode_id} {result['stop_reason']}",
+                    flush=True
+                )
+    summary = {
+        "episodes": len(tasks),
+        "successes": successes,
+        "success_rate": successes / len(tasks),
+        "stop_reasons": dict(stops),
+    }
+    _write_json(
+        output / "summary.json",
+        summary
+    )
+    print(json.dumps(summary))
+
+
+if __name__ == "__main__":
+    main()

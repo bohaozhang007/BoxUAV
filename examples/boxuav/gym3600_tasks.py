@@ -1,0 +1,75 @@
+"""Select Gym3600 episodes using the validation ZIP and read them from disk."""
+
+from dataclasses import dataclass
+import json
+from pathlib import Path, PurePosixPath
+from zipfile import ZipFile
+
+
+@dataclass(frozen=True)
+class GymTask:
+    episode_id: str
+    episode_dir: Path
+    family: str
+    target_actor: str
+    target_height_offset_m: float
+    # Measured world poses [x_cm, y_cm, z_cm, yaw_deg].
+    start_pose: tuple[float, float, float, float]
+    reference_endpoint: tuple[float, float, float, float]
+    # Pixel xyxy, with exclusive right and bottom edges.
+    first_box: tuple[int, int, int, int]
+
+
+def _pose(frame: dict) -> tuple[float, float, float, float]:
+    x, y, z = frame["uav_position_cm"]
+    return x, y, z, frame["uav_rotation_pyr_deg"][1]
+
+
+def load_val_split(archive_path: Path) -> tuple[dict[str, dict], list[GymTask]]:
+    """Return per-family simulator configs and tasks in split_manifest order."""
+    with ZipFile(archive_path) as archive:
+        manifest_path, = (
+            PurePosixPath(name) for name in archive.namelist()
+            if PurePosixPath(name).name == "split_manifest.json"
+        )
+        manifest = json.loads(archive.read(str(manifest_path)))
+    if manifest["split"] != "val":
+        raise ValueError(f"Expected a validation split, found {manifest['split']!r}")
+    root = Path(archive_path).parent / manifest["source"]
+    configs = {
+        family: json.loads((root / family / "config_snapshot.json").read_bytes())
+        for family in manifest["families"]
+    }
+    tasks = []
+    for entry in manifest["episodes"]:
+        episode = root / entry["path"]
+        metadata = json.loads((episode / "metadata.json").read_bytes())
+        frames = json.loads((episode / "captured_poses.json").read_bytes())
+        if (
+            metadata["episode_id"] != entry["episode_id"] or
+            metadata["target"]["actor"] != entry["target_actor"] or
+            len(frames) != entry["frames"] or
+            not frames
+        ):
+            raise ValueError(f"Episode does not match its manifest entry: {episode}")
+        case = metadata["case"]
+        height_offset = case.get(
+            "target_height_offset_m",
+            case.get(
+                "bolt_height_offset_m",
+                0.0
+            )
+        )
+        left, top, right, bottom = frames[0]["target_image_bbox_xyxy_px"]
+        task = GymTask(
+            episode_id=entry["episode_id"],
+            episode_dir=episode,
+            family=entry["family"],
+            target_actor=entry["target_actor"],
+            target_height_offset_m=height_offset,
+            start_pose=_pose(frames[0]),
+            reference_endpoint=_pose(frames[-1]),
+            first_box=(left, top, right + 1, bottom + 1)
+        )
+        tasks.append(task)
+    return configs, tasks
