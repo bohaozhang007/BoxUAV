@@ -50,11 +50,16 @@ def main():
         required=True,
         help="New directory for this evaluation run"
     )
-    parser.add_argument(
+    boxes = parser.add_mutually_exclusive_group()
+    boxes.add_argument(
         "--box-provider",
         metavar="MODULE",
-        help="Local module providing get_box(rgb, first_box) in pixel xyxy. "
-             "With --max-steps 1, omit it to use the annotated first box."
+        help="Use a custom local module providing get_box(rgb, first_box) in pixel xyxy"
+    )
+    boxes.add_argument(
+        "--sam2-weights",
+        type=Path,
+        help="SAM 2.1 Hiera Small checkpoint (default: sam2.1_hiera_small.pt in the Torch Hub checkpoints directory)"
     )
     parser.add_argument(
         "--server-url",
@@ -81,8 +86,10 @@ def main():
     get_box = _first_frame_box
     if args.box_provider:
         get_box = import_module(args.box_provider).get_box
-    elif args.max_steps > 1:
-        parser.error("--box-provider is required for multi-step evaluation")
+    elif args.max_steps > 1 or args.sam2_weights is not None:
+        from .sam2_boxes import Sam2Boxes
+
+        get_box = Sam2Boxes(args.sam2_weights).get_box
     configs, tasks = load_val_split(args.val_split)
     tasks = tasks[:args.limit]
     if not tasks:
