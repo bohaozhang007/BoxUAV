@@ -124,7 +124,7 @@ class BoxUAVInputs(transforms.DataTransformFn):
                 data["state"],
                 dtype=np.float32
             ),
-            "prompt": "Approach the object in the red bounding box.",
+            "prompt": "Approach the object in the bounding box.",
         }
 
         # ResizeImages will subsequently update these normalized boxes for its padding.
