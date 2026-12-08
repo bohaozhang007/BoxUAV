@@ -70,6 +70,12 @@ def _read_episode(path: Path) -> _Episode:
     actions[:-1, 2] = displacement[:, 2]
     actions[:-1, 3] = (np.diff(states[:, 3]) + np.pi) % (2 * np.pi) - np.pi
 
+    for frame in frames:
+        frame.setdefault(
+            "depth",
+            f"{Path(frame['rgb']).with_suffix('')}_depth.png"
+        )
+
     return _Episode(
         path=path,
         frames=[{key: frame[key] for key in ("rgb", "depth", "mask")} for frame in frames],
@@ -88,6 +94,13 @@ def _read_rgb(path: Path) -> np.ndarray:
 
 
 def _read_depth(path: Path) -> np.ndarray:
+    if path.suffix.lower() == ".png":
+        # Demo2 stores predicted depth as uint16 millimeters; downstream transforms expect meters.
+        with Image.open(path) as image:
+            return np.asarray(
+                image,
+                dtype=np.float32
+            ) * 0.001
     with np.load(path) as data:
         return data["depth_m"].astype(np.float32)
 
@@ -120,7 +133,7 @@ def _read_box(
 
 
 class BoxUAVDataset:
-    """Read demo1-3k samples before BoxUAVInputs; every frame is a training sample.
+    """Read local episode samples before BoxUAVInputs; every frame is a training sample.
 
     Actions are [dx_body, dy_body, dz_body, dyaw], in meters/radians.
     The terminal action is [0, 0, 0, 0]; chunk padding repeats it and remains supervised.
@@ -137,16 +150,22 @@ class BoxUAVDataset:
         if action_horizon < 1:
             raise ValueError("action_horizon must be positive")
         data_dir = Path(data_dir).expanduser().resolve()
-        manifest = json.loads((data_dir / "episodes_manifest.json").read_text())
-        if not manifest:
+        split_manifest_path = data_dir / "split_manifest.json"
+        if split_manifest_path.is_file():
+            manifest = json.loads(split_manifest_path.read_text())
+            episode_paths = [data_dir / entry["path"] for entry in manifest["episodes"]]
+        else:
+            manifest = json.loads((data_dir / "episodes_manifest.json").read_text())
+            # Legacy episode_path values refer to the acquisition machine; rebuild local paths.
+            episode_paths = [data_dir / "episodes" / entry["episode_id"] for entry in manifest]
+        if not episode_paths:
             raise ValueError(f"{data_dir}: episode manifest is empty")
         self._action_horizon = action_horizon
         self._use_depth = use_depth
         self._episodes = []
         self._index = []
-        for entry in manifest:
-            # Manifest episode_path values refer to the acquisition machine; rebuild local paths.
-            episode = _read_episode(data_dir / "episodes" / entry["episode_id"])
+        for episode_path in episode_paths:
+            episode = _read_episode(episode_path)
             episode_index = len(self._episodes)
             self._episodes.append(episode)
             self._index.extend((episode_index, frame_index) for frame_index in range(len(episode.frames)))

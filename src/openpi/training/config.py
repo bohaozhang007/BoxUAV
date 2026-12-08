@@ -230,8 +230,8 @@ class SimpleDataConfig(DataConfigFactory):
 
 @dataclasses.dataclass(frozen=True)
 class BoxUAVDataConfig(DataConfigFactory):
-    repo_id: str = "demo1-3k"
-    data_dir: str = str(pathlib.Path(__file__).resolve().parents[4] / "demo1-3k")
+    repo_id: str = "demo2-train"
+    data_dir: str = str(pathlib.Path(__file__).resolve().parents[4] / "data" / "demo2" / "train")
     depth_min: float = 0.1
     depth_max: float = 30.0
 
