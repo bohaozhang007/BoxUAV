@@ -640,6 +640,7 @@ _CONFIGS = [
         log_interval=1000,
         save_every_epochs=3,
         ema_decay=None,
+        wandb_enabled=False,
     ),
     #
     # Inference Aloha configs.
