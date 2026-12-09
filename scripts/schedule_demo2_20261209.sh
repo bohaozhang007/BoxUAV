@@ -19,6 +19,10 @@ training_command() {
         --exp-name "demo2_$1" --no-wandb-enabled)
     if [[ "$1" == setting1 ]]; then
         TRAIN+=(--model.no-use-depth)
+    elif [[ "$1" == setting3 ]]; then
+        TRAIN+=(--model.depth-only)
+    elif [[ "$1" == setting4 ]]; then
+        TRAIN+=(--model.depth-only --model.rgb-roi-grid-size 1)
     elif [[ "$1" != setting2 ]]; then
         return 1
     fi
@@ -63,7 +67,7 @@ if [[ "${1:-}" == run ]]; then
 fi
 
 if [[ "${1:-}" == --check ]]; then
-    for setting in setting2 setting1; do
+    for setting in setting2 setting1 setting3 setting4; do
         training_command "$setting"
         printf '%q ' "${TRAIN[@]}"
         printf '\n'
@@ -77,13 +81,27 @@ exec 9> "$LOG_DIR/scheduler.lock"
 flock -n 9 || { log 'Scheduler already running'; exit 1; }
 exec > >(tee -a "$LOG_DIR/scheduler.log") 2>&1
 declare -A NEXT
-NEXT[setting2]=$(date -d '2026-12-09 02:00:00' +%s)
-NEXT[setting1]=$(date -d '2026-12-09 07:00:00' +%s)
-log "Scheduled setting2 at 02:00 and setting1 at 07:00 on 2026-12-09 Asia/Shanghai; GPUs $GPUS; pane $TARGET"
+if [[ "${1:-}" == schedule34 ]]; then
+    JOBS=(setting3 setting4)
+    if [[ ! -f "$LOG_DIR/schedule34.times" ]]; then
+        start=$(date +%s)
+        printf '%s %s\n' "$start" "$(( start + 21600 ))" > "$LOG_DIR/schedule34.times"
+    fi
+    read -r start delayed < "$LOG_DIR/schedule34.times"
+    NEXT[setting3]=$start
+    NEXT[setting4]=$delayed
+else
+    JOBS=(setting2 setting1)
+    NEXT[setting2]=$(date -d '2026-12-09 02:00:00' +%s)
+    NEXT[setting1]=$(date -d '2026-12-09 07:00:00' +%s)
+fi
+for setting in "${JOBS[@]}"; do
+    log "Scheduled $setting at $(date -d "@${NEXT[$setting]}" -Is); GPUs $GPUS; pane $TARGET"
+done
 
 while true; do
     pending=0
-    for setting in setting2 setting1; do
+    for setting in "${JOBS[@]}"; do
         [[ -f "$LOG_DIR/$setting.submitted" ]] && continue
         pending=1
         (( $(date +%s) >= NEXT[$setting] )) || continue
@@ -110,7 +128,7 @@ while true; do
     done
     (( pending )) || break
     delay=60
-    for setting in setting2 setting1; do
+    for setting in "${JOBS[@]}"; do
         [[ -f "$LOG_DIR/$setting.submitted" ]] && continue
         remaining=$(( NEXT[$setting] - $(date +%s) ))
         (( remaining < delay )) && delay=$remaining
