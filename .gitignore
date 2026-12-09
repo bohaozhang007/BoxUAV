@@ -179,6 +179,8 @@ cython_debug/
 /outputs/
 /logs/
 /datasets/
+/.runtime/
+/.venv-infer/
 *.pt
 *.pth
 *.ckpt

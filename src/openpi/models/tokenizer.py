@@ -1,22 +1,64 @@
 import logging
 import os
+from pathlib import Path
 
 import jax
 import numpy as np
 import orbax.checkpoint as ocp
 import sentencepiece
-from transformers import AutoProcessor
 
-import openpi.models.utils.fsq_tokenizer as fsq_tokenizer
 import openpi.shared.download as download
 
 
+PALIGEMMA_TOKENIZER_PATHS = {
+    "zhongguancun": (
+        "/mnt/project_modelware/hxguan/hyk/bh/cvpr27/PointUAV/"
+        ".cache/openpi/big_vision/paligemma_tokenizer.model"
+    ),
+    "dji": str(Path(__file__).resolve().parents[3] / ".runtime/assets/paligemma_tokenizer.model"),
+}
+
+
+def resolve_paligemma_tokenizer_path(
+    tokenizer_path: str | None = None,
+    machine: str | None = None
+) -> str:
+    """Select a local resource by machine; explicit paths override machine presets."""
+    machine = (
+        machine or
+        os.environ.get("OPENPI_MACHINE") or
+        "zhongguancun"
+    )
+    if machine not in PALIGEMMA_TOKENIZER_PATHS:
+        raise ValueError(
+            f"Unknown tokenizer machine {machine!r}; choose from {tuple(PALIGEMMA_TOKENIZER_PATHS)}"
+        )
+    path = (
+        tokenizer_path or
+        os.environ.get("OPENPI_TOKENIZER_PATH") or
+        PALIGEMMA_TOKENIZER_PATHS[machine]
+    )
+    return os.path.expanduser(path)
+
+
 class PaligemmaTokenizer:
-    def __init__(self, max_len: int = 48):
+    def __init__(
+        self,
+        max_len: int = 48,
+        tokenizer_path: str | None = None,
+        machine: str | None = None
+    ):
         self._max_len = max_len
 
         path = download.maybe_download(
-            "/mnt/project_modelware/hxguan/hyk/bh/cvpr27/PointUAV/.cache/openpi/big_vision/paligemma_tokenizer.model"
+            resolve_paligemma_tokenizer_path(
+                tokenizer_path=tokenizer_path,
+                machine=machine
+            )
+        )
+        logging.info(
+            "Loading PaliGemma tokenizer from %s",
+            path
         )
         with path.open("rb") as f:
             self._tokenizer = sentencepiece.SentencePieceProcessor(model_proto=f.read())
@@ -52,6 +94,8 @@ class PaligemmaTokenizer:
 
 class FASTTokenizer:
     def __init__(self, max_len: int = 256, fast_tokenizer_path: str = "physical-intelligence/fast"):
+        from transformers import AutoProcessor
+
         self._max_len = max_len
 
         # Download base PaliGemma tokenizer
@@ -251,6 +295,8 @@ class FSQTokenizer:
     """
 
     def __init__(self, max_len: int = 256, fsq_tokenizer_path: str | None = None):
+        import openpi.models.utils.fsq_tokenizer as fsq_tokenizer
+
         self._max_len = max_len
 
         assert fsq_tokenizer_path is not None, "fsq_tokenizer_path must be provided"

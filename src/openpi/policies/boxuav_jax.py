@@ -1,0 +1,117 @@
+"""Local setting1 inference without importing training or PyTorch components."""
+
+import json
+import math
+from pathlib import Path
+
+from flax import traverse_util
+import jax
+import jax.numpy as jnp
+import orbax.checkpoint as ocp
+
+from openpi import transforms
+from openpi.models.pi0_config import Pi0Config
+from openpi.models.tokenizer import PaligemmaTokenizer
+from openpi.policies.boxuav_policy import BoxUAVInputs
+from openpi.policies.boxuav_policy import BoxUAVOutputs
+from openpi.policies.policy import Policy
+from openpi.shared import normalize
+
+
+def _restore_params(params_path: Path):
+    """Restore largest tensors first, without simultaneous host copies of the tree."""
+    sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    restored = {}
+    with ocp.PyTreeCheckpointer() as reader:
+        metadata = traverse_util.flatten_dict(reader.metadata(params_path)["params"])
+        entries = sorted(
+            metadata.items(),
+            key=lambda entry: math.prod(entry[1].shape),
+            reverse=True
+        )
+        for index, (key, value) in enumerate(entries):
+            item = traverse_util.unflatten_dict({("params",) + key: value})
+            restore_args = traverse_util.unflatten_dict({
+                ("params",) + key: ocp.ArrayRestoreArgs(
+                    sharding=sharding,
+                    restore_type=jax.Array,
+                    # Orbax otherwise copies even tensors already in BF16.
+                    dtype=None if value.dtype == jnp.bfloat16 else jnp.bfloat16
+                )
+            })
+            # An explicit empty transform tree enables partial restore in
+            # Orbax 0.11.13: only the requested leaf is read from the checkpoint.
+            part = reader.restore(
+                params_path,
+                args=ocp.args.PyTreeRestore(
+                    item=item,
+                    restore_args=restore_args,
+                    transforms={}
+                )
+            )
+            leaf = traverse_util.flatten_dict(part)[("params",) + key]
+            leaf.block_until_ready()
+            output_key = key[:-1] if key[-1] == "value" else key
+            restored[output_key] = leaf
+            del part
+            if index % 10 == 0 or index + 1 == len(entries):
+                print(
+                    f"Restored {index + 1}/{len(entries)} tensors",
+                    flush=True
+                )
+    return traverse_util.unflatten_dict(restored)
+
+
+def create_policy(
+    checkpoint_dir: Path,
+    tokenizer_path: Path | None = None,
+    machine: str | None = None
+) -> Policy:
+    checkpoint_dir = checkpoint_dir.expanduser().resolve()
+    saved = json.loads((checkpoint_dir / "assets" / "metadata.json").read_text())["train_config"]
+    if saved["name"] != "boxuav_pi05":
+        raise ValueError(f"Expected boxuav_pi05, got {saved['name']}")
+    config = Pi0Config(**saved["model"])
+    if (
+        not config.pi05 or
+        config.use_depth or
+        config.depth_only or
+        config.rgb_roi_grid_size != 0
+    ):
+        raise ValueError("This inference entry point requires a pi05 setting1 RGB checkpoint.")
+    asset_id = saved["data"]["assets"]["asset_id"] or saved["data"]["repo_id"]
+    norm_stats = normalize.load(checkpoint_dir / "assets" / asset_id)
+    tokenizer = PaligemmaTokenizer(
+        config.max_token_len,
+        tokenizer_path=str(tokenizer_path) if tokenizer_path is not None else None,
+        machine=machine
+    )
+    params = _restore_params(checkpoint_dir / "params")
+    model = config.load(params)
+    return Policy(
+        model,
+        transforms=[
+            BoxUAVInputs(use_depth=False),
+            transforms.Normalize(
+                norm_stats,
+                use_quantiles=True
+            ),
+            transforms.ResizeImages(
+                224,
+                224
+            ),
+            transforms.TokenizePrompt(
+                tokenizer,
+                discrete_state_input=config.discrete_state_input
+            ),
+            transforms.PadStatesAndActions(config.action_dim),
+        ],
+        output_transforms=[
+            transforms.Unnormalize(
+                norm_stats,
+                use_quantiles=True
+            ),
+            BoxUAVOutputs(),
+        ],
+        metadata={"use_depth": False, "action_horizon": config.action_horizon},
+    )

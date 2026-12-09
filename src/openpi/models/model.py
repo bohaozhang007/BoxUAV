@@ -13,16 +13,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
-import safetensors
-import torch
 
-from openpi.models_pytorch import pi0_pytorch
 import openpi.shared.array_typing as at
 
 logger = logging.getLogger("openpi")
 
 # Type variable for array types (JAX arrays, PyTorch tensors, or numpy arrays)
-ArrayT = TypeVar("ArrayT", bound=jax.Array | torch.Tensor | np.ndarray)
+ArrayT = TypeVar(
+    "ArrayT",
+    bound=at.Array | np.ndarray
+)
 
 
 class ModelType(enum.Enum):
@@ -127,7 +127,13 @@ class Observation(Generic[ArrayT]):
         for key in data["image"]:
             if data["image"][key].dtype == np.uint8:
                 data["image"][key] = data["image"][key].astype(np.float32) / 255.0 * 2.0 - 1.0
-            elif hasattr(data["image"][key], "dtype") and data["image"][key].dtype == torch.uint8:
+            elif (
+                at.torch is not None and
+                hasattr(data["image"][key], "dtype") and
+                data["image"][key].dtype == at.torch.uint8
+            ):
+                import torch
+
                 data["image"][key] = data["image"][key].to(torch.float32).permute(0, 3, 1, 2) / 255.0 * 2.0 - 1.0
         return cls(
             images=data["image"],
@@ -249,6 +255,10 @@ class BaseModelConfig(abc.ABC):
         return nnx.merge(graphdef, state)
 
     def load_pytorch(self, train_config, weight_path: str):
+        import safetensors.torch
+
+        from openpi.models_pytorch import pi0_pytorch
+
         logger.info(f"train_config: {train_config}")
         model = pi0_pytorch.PI0Pytorch(config=train_config.model)
         safetensors.torch.load_model(model, weight_path)
