@@ -1,4 +1,4 @@
-"""Select Gym3600 episodes using the validation ZIP and read them from disk."""
+"""Read Gym3600 validation episodes from disk in manifest order."""
 
 from dataclasses import dataclass
 import json
@@ -27,28 +27,37 @@ def _pose(frame: dict) -> tuple[float, float, float, float]:
 
 def load_val_split(archive_path: Path) -> tuple[dict[str, dict], list[GymTask]]:
     """Return per-family simulator configs and tasks in split_manifest order."""
-    with ZipFile(archive_path) as archive:
-        manifest_path, = (
-            PurePosixPath(name) for name in archive.namelist()
-            if PurePosixPath(name).name == "split_manifest.json"
-        )
-        manifest = json.loads(archive.read(str(manifest_path)))
+    root = Path(archive_path)
+    if root.is_dir():
+        manifest = json.loads((root / "split_manifest.json").read_bytes())
+    else:
+        with ZipFile(root) as archive:
+            manifest_path, = (
+                PurePosixPath(name) for name in archive.namelist()
+                if PurePosixPath(name).name == "split_manifest.json"
+            )
+            manifest = json.loads(archive.read(str(manifest_path)))
+        root = root.parent / manifest["source"]
     if manifest["split"] != "val":
         raise ValueError(f"Expected a validation split, found {manifest['split']!r}")
-    root = Path(archive_path).parent / manifest["source"]
-    configs = {
-        family: json.loads((root / family / "config_snapshot.json").read_bytes())
-        for family in manifest["families"]
-    }
+    configs = {}
+    for family in manifest["families"]:
+        config = json.loads((root / family / "config_snapshot.json").read_bytes())
+        if "sources" in config:
+            # Both demo2 batches use the same scene, camera and collision settings.
+            snapshot = config["sources"]["gym3600_bolts_balls_20261205_val400"]
+            config = json.loads((root / snapshot).read_bytes())
+        configs[family] = config
     tasks = []
     for entry in manifest["episodes"]:
         episode = root / entry["path"]
         metadata = json.loads((episode / "metadata.json").read_bytes())
         frames = json.loads((episode / "captured_poses.json").read_bytes())
+        frame_count = entry["frame_count"] if "frame_count" in entry else entry["frames"]
         if (
             metadata["episode_id"] != entry["episode_id"] or
             metadata["target"]["actor"] != entry["target_actor"] or
-            len(frames) != entry["frames"] or
+            len(frames) != frame_count or
             not frames
         ):
             raise ValueError(f"Episode does not match its manifest entry: {episode}")

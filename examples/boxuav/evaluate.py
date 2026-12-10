@@ -42,7 +42,7 @@ def main():
     parser.add_argument(
         "--val-split",
         type=Path,
-        default=ROOT / "outputs/complete/gym3600_bolts_balls_20261205_val400.zip"
+        default=ROOT / "outputs/complete/demo2/gym_demo2_val600_20261208"
     )
     parser.add_argument(
         "--output",
@@ -68,7 +68,7 @@ def main():
     parser.add_argument(
         "--depth-weights",
         type=Path,
-        help="Defaults to the YOLO26n-depth weights in the Gym3600 dataset"
+        help="Defaults to the dataset's YOLO26n-depth weights or PointUAV/weights/yolo26n-depth.pt"
     )
     parser.add_argument(
         "--limit",
@@ -94,7 +94,8 @@ def main():
     tasks = tasks[:args.limit]
     if not tasks:
         parser.error("The validation split contains no episodes")
-    weights = args.depth_weights or tasks[0].episode_dir.parents[2] / "depth_yolo26n/yolo26n-depth.pt"
+    dataset_weights = tasks[0].episode_dir.parents[2] / "depth_yolo26n/yolo26n-depth.pt"
+    weights = args.depth_weights or (dataset_weights if dataset_weights.is_file() else ROOT / "weights/yolo26n-depth.pt")
     depth = None
 
     def predict_depth_mm(rgb):
