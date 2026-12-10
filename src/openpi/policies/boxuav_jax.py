@@ -14,6 +14,7 @@ from openpi.models.pi0_config import Pi0Config
 from openpi.models.tokenizer import PaligemmaTokenizer
 from openpi.policies.boxuav_policy import BoxUAVInputs
 from openpi.policies.boxuav_policy import BoxUAVOutputs
+from openpi.policies.boxuav_policy import DrawBoxes
 from openpi.policies.policy import Policy
 from openpi.shared import normalize
 
@@ -100,6 +101,7 @@ def create_policy(
                 224,
                 224
             ),
+            DrawBoxes(),
             transforms.TokenizePrompt(
                 tokenizer,
                 discrete_state_input=config.discrete_state_input

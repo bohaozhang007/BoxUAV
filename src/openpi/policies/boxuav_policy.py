@@ -36,7 +36,7 @@ def _draw_box(
     image: np.ndarray,
     box: np.ndarray
 ) -> np.ndarray:
-    """Draw a six-pixel red border outside the pixel xyxy box, before resizing."""
+    """Draw a one-pixel red border outside the pixel xyxy box, after resizing."""
     image = image.copy()
     height, width = image.shape[:2]
     x1, y1 = np.floor(box[:2]).astype(int)
@@ -54,21 +54,21 @@ def _draw_box(
     left, right = (
         max(
             0,
-            x1 - 6
+            x1 - 1
         ),
         min(
             width,
-            x2 + 6
+            x2 + 1
         )
     )
     top, bottom = (
         max(
             0,
-            y1 - 6
+            y1 - 1
         ),
         min(
             height,
-            y2 + 6
+            y2 + 1
         )
     )
     image[top:y1, left:right] = (255, 0, 0)
@@ -105,15 +105,6 @@ class BoxUAVInputs(transforms.DataTransformFn):
         data: dict
     ) -> dict:
         images = {key: _parse_image(data[key]) for key in ("reference_rgb", "current_rgb")}
-        for image_key, box_key in (("reference_rgb", "reference_box"), ("current_rgb", "target_box")):
-            if not self.depth_only:
-                images[image_key] = _draw_box(
-                    images[image_key],
-                    np.asarray(
-                        data[box_key],
-                        dtype=np.float32
-                    )
-                )
         inputs = {
             "image": images,
             "image_mask": dict.fromkeys(
@@ -171,6 +162,35 @@ class BoxUAVInputs(transforms.DataTransformFn):
                 dtype=np.float32
             )
         return inputs
+
+
+@dataclasses.dataclass(frozen=True)
+class DrawBoxes(transforms.DataTransformFn):
+    """Draw RGB boxes after ResizeImages has aligned images and normalized boxes."""
+
+    enabled: bool = True
+
+    def __call__(
+        self,
+        data: dict
+    ) -> dict:
+        if not self.enabled:
+            return data
+        for image_key, box_key in (("reference_rgb", "reference_box"), ("current_rgb", "target_box")):
+            image = data["image"][image_key]
+            height, width = image.shape[:2]
+            box = np.asarray(
+                data[box_key],
+                dtype=np.float32
+            ) * np.asarray(
+                [width, height] * 2,
+                dtype=np.float32
+            )
+            data["image"][image_key] = _draw_box(
+                image,
+                box
+            )
+        return data
 
 
 @dataclasses.dataclass(frozen=True)
