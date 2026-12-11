@@ -1,20 +1,14 @@
-"""Serial HTTP evaluation for BoxUAV.
+"""Compatibility command for the shared pi05 setting1 JAX server.
 
-POST /reset to start an episode and learn whether depth is required. Then POST
-each observation to /predict, including the first. Fields: image (base64 RGB
-image), box (pixel xyxy, exclusive right/bottom), pose ([x_cm,y_cm,z_cm,yaw_deg]),
-and, when requested, depth_mm (base64 16-bit grayscale PNG). The action response
-contains the predicted chunk of body-frame [forward_m,right_m,up_m,delta_yaw_rad].
+Simulation and aircraft clients use the same server and observation protocol.
+The existing --checkpoint-dir/--port command now forwards to serve_boxuav_jax.
+Frame decoding remains here for reuse by the shared server.
 """
 
-import argparse
 import base64
 from io import BytesIO
-from pathlib import Path
 
-from flask import Flask, jsonify, request
 import numpy as np
-from openpi_client.boxuav_geometry import relative_state
 from PIL import Image
 
 
@@ -52,97 +46,11 @@ def read_frame(
     return frame
 
 
-def create_app(policy) -> Flask:
-    app = Flask(__name__)
-    use_depth = policy.metadata["use_depth"]
-    ready = False
-    reference = None
-
-    @app.post("/reset")
-    def reset():
-        nonlocal ready, reference
-        reference = None
-        ready = True
-        return jsonify(
-            status="success",
-            metadata={"use_depth": use_depth}
-        )
-
-    @app.post("/predict")
-    def predict():
-        nonlocal reference
-        if not ready:
-            return jsonify(
-                status="error",
-                message="Call /reset before /predict"
-            ), 409
-        try:
-            current = read_frame(
-                request.get_json(),
-                use_depth
-            )
-            first = current if reference is None else reference
-            state = relative_state(
-                first["pose"],
-                current["pose"]
-            )
-        except (KeyError, TypeError, ValueError, OSError) as exc:
-            return jsonify(
-                status="error",
-                message=str(exc)
-            ), 400
-
-        inputs = {
-            "reference_rgb": first["rgb"],
-            "current_rgb": current["rgb"],
-            "reference_box": first["box"],
-            "target_box": current["box"],
-            "state": state,
-        }
-        if use_depth:
-            inputs["reference_depth"] = first["depth"]
-            inputs["current_depth"] = current["depth"]
-        output = policy.infer(inputs)
-        actions = np.asarray(output["actions"])
-        if (
-            actions.ndim != 2 or
-            actions.shape[1] != 4 or
-            len(actions) == 0 or
-            not np.isfinite(actions).all()
-        ):
-            raise ValueError("Expected a nonempty finite [H, 4] action chunk")
-        if reference is None:
-            reference = first
-        return jsonify(
-            status="success",
-            action=actions.tolist()
-        )
-
-    return app
-
-
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--checkpoint-dir",
-        type=Path,
-        required=True
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=8002
-    )
-    args = parser.parse_args()
-    from boxuav_policy_loader import create_policy
+    # Import lazily: the shared server imports read_frame from this module.
+    from serve_boxuav_jax import main as serve
 
-    app = create_app(create_policy(args.checkpoint_dir))
-    app.run(
-        host="0.0.0.0",
-        port=args.port,
-        threaded=False,
-        use_reloader=False
-    )
+    serve()
 
 
 if __name__ == "__main__":
