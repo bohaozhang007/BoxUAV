@@ -72,7 +72,8 @@ class Gym3600Simulator(Simulator):
         bounds = scene["interior_bounds_cm"]
         if np.any(target[:3] < bounds[:3]) or np.any(target[:3] > bounds[3:]):
             raise ValueError("Action leaves the room")
-        command = {"position_cm": target[:3], "yaw_deg": target[3]}
+        # UnrealCV rejects scientific notation for yaw values close to zero.
+        command = {"position_cm": target[:3], "yaw_deg": f"{target[3]:.6f}"}
         collision_check(
             [{"position_cm": current[:3]}, command],
             self.objects,
