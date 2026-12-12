@@ -89,10 +89,6 @@ def run_episode(
             box
         )
     steps = []
-    start_yaw = np.deg2rad(start_pose[3])
-    cosine, sine = np.cos(start_yaw), np.sin(start_yaw)
-    previous_pose = None
-    small_count = 0
     stop = None
     rejected_action = None
     while stop is None:
@@ -105,6 +101,11 @@ def run_episode(
             pose,
             depth_mm=predict_depth_mm(rgb) if use_depth else None,
             server_url=server_url
+        )
+        stop_after_chunk = (
+            len(actions) >= 5 and
+            np.all(np.abs(actions[-3:, :3]) < 0.03) and
+            np.all(np.abs(actions[-3:, 3]) < np.deg2rad(1.0))
         )
         for action in actions[:2]:
             try:
@@ -126,28 +127,12 @@ def run_episode(
                     rgb,
                     box
                 )
-            if previous_pose is not None:
-                # UAV-Flow compares displacements along the initial pose's axes, in cm.
-                dx, dy, dz, dyaw = pose - previous_pose
-                forward = cosine * dx + sine * dy
-                right = -sine * dx + cosine * dy
-                yaw_deg = (dyaw + 180.0) % 360.0 - 180.0
-                if (
-                    abs(forward) < 3.0 and
-                    abs(right) < 3.0 and
-                    abs(dz) < 3.0 and
-                    abs(yaw_deg) < 1.0
-                ):
-                    small_count += 1
-                else:
-                    small_count = 0
-            previous_pose = pose
-            if small_count >= 5:
-                stop = "small_motion_stop"
-                break
             if len(steps) == max_steps:
                 stop = "max_steps_stop"
                 break
+        if stop is None and stop_after_chunk:
+            stop = "small_motion_stop"
+
     return {
         "episode_id": task.episode_id,
         "checkpoint": checkpoint,
