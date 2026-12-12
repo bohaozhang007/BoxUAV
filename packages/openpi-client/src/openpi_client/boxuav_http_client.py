@@ -46,14 +46,14 @@ def _encode_png(pixels: np.ndarray) -> str:
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-def reset_model(server_url: str = DEFAULT_SERVER_URL) -> bool:
-    """Start an episode. The returned flag indicates whether to send depth."""
+def reset_model(server_url: str = DEFAULT_SERVER_URL) -> dict:
+    """Start an episode and return the loaded checkpoint's metadata."""
     result = _post(
         server_url.rstrip("/") + "/reset",
         {},
         10
     )
-    return result["metadata"]["use_depth"]
+    return result["metadata"]
 
 
 def predict(

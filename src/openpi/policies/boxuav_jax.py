@@ -69,7 +69,8 @@ def create_policy(
     machine: str | None = None
 ) -> Policy:
     checkpoint_dir = checkpoint_dir.expanduser().resolve()
-    saved = json.loads((checkpoint_dir / "assets" / "metadata.json").read_text())["train_config"]
+    metadata = json.loads((checkpoint_dir / "assets" / "metadata.json").read_text())
+    saved = metadata["train_config"]
     if saved["name"] != "boxuav_pi05":
         raise ValueError(f"Expected boxuav_pi05, got {saved['name']}")
     config = Pi0Config(**saved["model"])
@@ -116,5 +117,10 @@ def create_policy(
             ),
             BoxUAVOutputs(),
         ],
-        metadata={"use_depth": config.use_depth, "action_horizon": config.action_horizon},
+        metadata={
+            "exp_name": saved.get("exp_name"),
+            "checkpoint_step": metadata.get("step"),
+            "use_depth": config.use_depth,
+            "action_horizon": config.action_horizon,
+        },
     )
