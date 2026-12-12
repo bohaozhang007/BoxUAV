@@ -99,7 +99,8 @@ def compute_boxuav_stats(
     dataset = BoxUAVDataset(
         config.data.data_dir,
         config.model.action_horizon,
-        use_depth=False
+        use_depth=False,
+        demo3=config.data.demo3
     )
     indices = np.arange(len(dataset))
     if max_frames is not None and max_frames < len(indices):
@@ -133,10 +134,18 @@ def compute_boxuav_stats(
     )
 
 
-def main(config_name: str, max_frames: int | None = None):
+def main(
+    config_name: str,
+    max_frames: int | None = None,
+    *,
+    demo3: bool = False
+):
     if max_frames is not None and max_frames < 2:
         raise ValueError("max_frames must be at least 2.")
-    config = _config.get_config(config_name)
+    config = _config.get_config(
+        config_name,
+        demo3=demo3
+    )
     if isinstance(
         config.data,
         _config.BoxUAVDataConfig

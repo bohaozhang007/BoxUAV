@@ -68,6 +68,7 @@ class DataConfig:
     repo_id: str | None = None
     # Local directory containing raw BoxUAV episodes.
     data_dir: str | None = None
+    demo3: bool = False
     # Directory within the assets directory containing the data assets.
     asset_id: str | None = None
     # Contains precomputed normalization stats. If None, normalization will not be performed.
@@ -233,6 +234,7 @@ class SimpleDataConfig(DataConfigFactory):
 class BoxUAVDataConfig(DataConfigFactory):
     repo_id: str = "demo2-train"
     data_dir: str = str(pathlib.Path(__file__).resolve().parents[4] / "data" / "demo2" / "train")
+    demo3: bool = False
     depth_min: float = 0.1
     depth_max: float = 30.0
 
@@ -252,6 +254,7 @@ class BoxUAVDataConfig(DataConfigFactory):
                 model_config
             ),
             data_dir=self.data_dir,
+            demo3=self.demo3,
             data_transforms=_transforms.Group(
                 inputs=[
                     boxuav_policy.BoxUAVInputs(
@@ -512,6 +515,8 @@ class TrainConfig:
     project_name: str = "openpi"
     # Experiment name. Will be used to name the metadata and checkpoint directories.
     exp_name: str = tyro.MISSING
+    # Select demo3 RGB-only training with a five-action chunk.
+    demo3: bool = False
 
     # Defines the model config. Some attributes (action_dim, action_horizon, and max_token_len) are shared by all models
     # -- see BaseModelConfig. Specific model implementations (e.g., Pi0Config) inherit from BaseModelConfig and may
@@ -1060,15 +1065,60 @@ if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
 
 
+def _resolve_demo3(config: TrainConfig) -> TrainConfig:
+    if not config.demo3:
+        return config
+    if config.name != "boxuav_pi05":
+        raise ValueError("--demo3 is only supported by boxuav_pi05")
+    assert isinstance(
+        config.model,
+        pi0_config.Pi0Config
+    )
+    assert isinstance(
+        config.data,
+        BoxUAVDataConfig
+    )
+    return dataclasses.replace(
+        config,
+        model=dataclasses.replace(
+            config.model,
+            use_depth=False,
+            depth_only=False,
+            rgb_roi_grid_size=0,
+            action_horizon=5,
+        ),
+        data=dataclasses.replace(
+            config.data,
+            repo_id="demo3-train",
+            data_dir=str(pathlib.Path(__file__).resolve().parents[4] / "data" / "demo3" / "train"),
+            demo3=True,
+            assets=dataclasses.replace(
+                config.data.assets,
+                asset_id="demo3-train",
+            ),
+        ),
+    )
+
+
 def cli() -> TrainConfig:
-    return tyro.extras.overridable_config_cli({k: (k, v) for k, v in _CONFIGS_DICT.items()})
+    return _resolve_demo3(tyro.extras.overridable_config_cli({k: (k, v) for k, v in _CONFIGS_DICT.items()}))
 
 
-def get_config(config_name: str) -> TrainConfig:
+def get_config(
+    config_name: str,
+    *,
+    demo3: bool = False
+) -> TrainConfig:
     """Get a config by name."""
     if config_name not in _CONFIGS_DICT:
         closest = difflib.get_close_matches(config_name, _CONFIGS_DICT.keys(), n=1, cutoff=0.0)
         closest_str = f" Did you mean '{closest[0]}'? " if closest else ""
         raise ValueError(f"Config '{config_name}' not found.{closest_str}")
 
-    return _CONFIGS_DICT[config_name]
+    config = _CONFIGS_DICT[config_name]
+    if demo3:
+        return _resolve_demo3(dataclasses.replace(
+            config,
+            demo3=True
+        ))
+    return config

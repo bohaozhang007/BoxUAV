@@ -146,7 +146,8 @@ def create_torch_dataset(
         return BoxUAVDataset(
             data_config.data_dir,
             action_horizon,
-            use_depth=model_config.use_depth
+            use_depth=model_config.use_depth,
+            demo3=data_config.demo3
         )
 
     repo_id = data_config.repo_id
