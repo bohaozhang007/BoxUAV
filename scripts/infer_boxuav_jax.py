@@ -37,6 +37,11 @@ def main():
         help="Override the tokenizer resource path."
     )
     parser.add_argument(
+        "--old-drawbox",
+        action="store_true",
+        help="Draw 6 px RGB borders before resizing instead of 1 px after resizing when RGB boxes are enabled."
+    )
+    parser.add_argument(
         "--runs",
         type=int,
         default=2
@@ -54,7 +59,8 @@ def main():
     policy = create_policy(
         args.checkpoint_dir,
         tokenizer_path=args.tokenizer_path,
-        machine=args.machine
+        machine=args.machine,
+        old_drawbox=args.old_drawbox
     )
     print(
         f"Loaded in {time.perf_counter() - start:.3f}s",

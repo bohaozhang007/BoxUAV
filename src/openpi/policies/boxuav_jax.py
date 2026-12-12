@@ -66,7 +66,8 @@ def _restore_params(params_path: Path):
 def create_policy(
     checkpoint_dir: Path,
     tokenizer_path: Path | None = None,
-    machine: str | None = None
+    machine: str | None = None,
+    old_drawbox: bool = False
 ) -> Policy:
     checkpoint_dir = checkpoint_dir.expanduser().resolve()
     metadata = json.loads((checkpoint_dir / "assets" / "metadata.json").read_text())
@@ -93,7 +94,8 @@ def create_policy(
                 use_depth=config.use_depth,
                 depth_only=config.depth_only,
                 depth_min=data["depth_min"],
-                depth_max=data["depth_max"]
+                depth_max=data["depth_max"],
+                old_drawbox=old_drawbox
             ),
             transforms.Normalize(
                 norm_stats,
@@ -103,7 +105,7 @@ def create_policy(
                 224,
                 224
             ),
-            DrawBoxes(enabled=not config.depth_only),
+            DrawBoxes(enabled=not config.depth_only and not old_drawbox),
             transforms.TokenizePrompt(
                 tokenizer,
                 discrete_state_input=config.discrete_state_input
@@ -120,6 +122,7 @@ def create_policy(
         metadata={
             "exp_name": saved.get("exp_name"),
             "checkpoint_step": metadata.get("step"),
+            "old_drawbox": old_drawbox,
             "use_depth": config.use_depth,
             "action_horizon": config.action_horizon,
         },

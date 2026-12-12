@@ -34,9 +34,10 @@ def _parse_image(image) -> np.ndarray:
 
 def _draw_box(
     image: np.ndarray,
-    box: np.ndarray
+    box: np.ndarray,
+    thickness: int = 1
 ) -> np.ndarray:
-    """Draw a one-pixel red border outside the pixel xyxy box, after resizing."""
+    """Draw a red border outside the pixel xyxy box."""
     image = image.copy()
     height, width = image.shape[:2]
     x1, y1 = np.floor(box[:2]).astype(int)
@@ -54,21 +55,21 @@ def _draw_box(
     left, right = (
         max(
             0,
-            x1 - 1
+            x1 - thickness
         ),
         min(
             width,
-            x2 + 1
+            x2 + thickness
         )
     )
     top, bottom = (
         max(
             0,
-            y1 - 1
+            y1 - thickness
         ),
         min(
             height,
-            y2 + 1
+            y2 + thickness
         )
     )
     image[top:y1, left:right] = (255, 0, 0)
@@ -93,6 +94,7 @@ class BoxUAVInputs(transforms.DataTransformFn):
     depth_only: bool = False
     depth_min: float = 0.1
     depth_max: float = 30.0
+    old_drawbox: bool = False
 
     def __post_init__(self):
         if self.depth_only and not self.use_depth:
@@ -121,10 +123,17 @@ class BoxUAVInputs(transforms.DataTransformFn):
         # ResizeImages will subsequently update these normalized boxes for its padding.
         for image_key, box_key in (("reference_rgb", "reference_box"), ("current_rgb", "target_box")):
             height, width = images[image_key].shape[:2]
-            inputs[box_key] = np.asarray(
+            box = np.asarray(
                 data[box_key],
                 dtype=np.float32
-            ) / np.asarray(
+            )
+            if self.old_drawbox and not self.depth_only:
+                images[image_key] = _draw_box(
+                    images[image_key],
+                    box,
+                    thickness=6
+                )
+            inputs[box_key] = box / np.asarray(
                 [width, height] * 2,
                 dtype=np.float32
             )
