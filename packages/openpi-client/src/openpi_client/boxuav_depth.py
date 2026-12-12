@@ -46,10 +46,14 @@ class GymDepth:
             meters.min() <= 0
         ):
             raise ValueError("Expected positive finite depth aligned with the RGB frame")
-        mm = np.rint(meters * 1000)
-        if mm.max() > 65535:
-            raise ValueError("Depth exceeds the uint16 millimeter range")
-        return np.maximum(
+        # Match Gym3600's saturating PNG conversion. Scale in float32 to avoid FP16 overflow.
+        mm = np.rint(np.multiply(
+            meters,
+            1000,
+            dtype=np.float32
+        ))
+        return np.clip(
             mm,
-            1
+            1,
+            np.iinfo(np.uint16).max
         ).astype(np.uint16)
