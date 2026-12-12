@@ -1,11 +1,25 @@
+from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import gzip
+import hashlib
 import json
 import logging
 from pathlib import Path
+import tempfile
 
 import numpy as np
 from PIL import Image
+
+_IMAGE_VALIDATION = "pillow_load_v1"
+
+
+def _validate_image(path: Path) -> None:
+    # Opening a JPEG only reads its header. Decode the pixels to catch truncated files.
+    try:
+        with Image.open(path) as image:
+            image.load()
+    except (OSError, ValueError, SyntaxError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
 
 
 @dataclasses.dataclass(frozen=True)
@@ -22,7 +36,8 @@ class _Episode:
 def _read_episode(
     path: Path,
     *,
-    demo3: bool = False
+    demo3: bool = False,
+    validate_images: bool = True
 ) -> _Episode:
     metadata = json.loads((path / "metadata.json").read_text())
     if demo3:
@@ -94,11 +109,13 @@ def _read_episode(
             np.any(boxes[:, 2:] <= boxes[:, :2])
         ):
             raise ValueError(f"{path}: invalid vehicle boxes")
-        # Check all frame files before indexing; never bridge across a missing frame.
-        for frame in frames:
-            image_path = path / frame["image"]
-            if image_path.stat().st_size == 0:
-                raise ValueError(f"{image_path}: empty image")
+        # Validate once when building the persistent episode list.
+        if validate_images:
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                list(pool.map(
+                    _validate_image,
+                    (path / frame["image"] for frame in frames)
+                ))
         descent = position[0, 2] - position[-1, 2]
         if abs(descent) < 0.5:
             prompt = "Approach the vehicle in the bounding box while maintaining altitude."
@@ -125,11 +142,14 @@ def _read_episode(
 
 
 def _read_rgb(path: Path) -> np.ndarray:
-    with Image.open(path) as image:
-        return np.array(
-            image.convert("RGB"),
-            dtype=np.uint8
-        )
+    try:
+        with Image.open(path) as image:
+            return np.array(
+                image.convert("RGB"),
+                dtype=np.uint8
+            )
+    except OSError as exc:
+        raise OSError(f"Failed to decode {path}: {exc}") from exc
 
 
 def _read_depth(path: Path) -> np.ndarray:
@@ -177,6 +197,7 @@ class BoxUAVDataset:
     Actions are [dx_body, dy_body, dz_body, dyaw], in meters/radians.
     The terminal action is [0, 0, 0, 0]; chunk padding repeats it and remains supervised.
     RGB, depth in meters, and pixel xyxy boxes are returned at their original resolution.
+    Demo3 reuses valid_episodes.json; after editing the data, remove it and recompute norm stats.
     """
 
     def __init__(
@@ -193,8 +214,19 @@ class BoxUAVDataset:
             raise ValueError("Demo3 has no depth; use setting1 with use_depth=False")
         data_dir = Path(data_dir).expanduser().resolve()
         split_manifest_path = data_dir / "split_manifest.json"
+        cached_manifest = None
+        cache_path = data_dir / "valid_episodes.json"
         if demo3:
-            manifest = json.loads((data_dir / "episodes.json").read_text())
+            manifest_bytes = (data_dir / "episodes.json").read_bytes()
+            manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
+            manifest = json.loads(manifest_bytes)
+            if cache_path.is_file():
+                cached_manifest = json.loads(cache_path.read_text())
+                if cached_manifest.get("image_validation") != _IMAGE_VALIDATION:
+                    raise ValueError(f"{cache_path}: missing full image validation; remove cache and recompute norm stats")
+                if cached_manifest["manifest_sha256"] != manifest_hash:
+                    raise ValueError(f"{cache_path}: episodes.json changed; remove this cache and recompute norm stats")
+                manifest = cached_manifest["episodes"]
             episode_paths = [data_dir / entry["episode"] for entry in manifest]
         elif split_manifest_path.is_file():
             manifest = json.loads(split_manifest_path.read_text())
@@ -210,15 +242,33 @@ class BoxUAVDataset:
         self._episodes = []
         self._index = []
         self.skipped_episodes: dict[str, str] = {}
+        if cached_manifest is not None:
+            self.skipped_episodes = cached_manifest["skipped_episodes"]
+            cached_lengths = {entry["episode"]: entry["frames"] for entry in manifest}
+            logging.info(
+                "Reusing %s: %d valid episodes, %d skipped; no image file checks.",
+                cache_path,
+                len(episode_paths),
+                len(self.skipped_episodes)
+            )
         for episode_path in episode_paths:
             try:
                 episode = _read_episode(
                     episode_path,
-                    demo3=demo3
+                    demo3=demo3,
+                    validate_images=cached_manifest is None
                 )
+                relative_path = episode_path.relative_to(data_dir).as_posix() if cached_manifest is not None else None
+                if cached_manifest is not None and len(episode.frames) != cached_lengths[relative_path]:
+                    raise ValueError(f"{episode_path}: frame count differs from valid_episodes.json")
             except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
                 if not demo3:
                     raise
+                if cached_manifest is not None:
+                    raise ValueError(
+                        f"{episode_path}: cached episode could not be loaded; "
+                        f"remove {cache_path} and recompute norm stats"
+                    ) from exc
                 self.skipped_episodes[episode_path.name] = str(exc)
                 logging.warning(
                     "Skipping demo3 episode %s: %s",
@@ -231,6 +281,36 @@ class BoxUAVDataset:
             self._index.extend((episode_index, frame_index) for frame_index in range(len(episode.frames)))
         if not self._index:
             raise ValueError(f"{data_dir}: no valid episodes")
+        if demo3 and cached_manifest is None:
+            valid_manifest = {
+                "manifest_sha256": manifest_hash,
+                "image_validation": _IMAGE_VALIDATION,
+                "episodes": [
+                    {"episode": episode.path.relative_to(data_dir).as_posix(), "frames": len(episode.frames)}
+                    for episode in self._episodes
+                ],
+                "skipped_episodes": self.skipped_episodes,
+            }
+            # Publish atomically so another process never reads a partial manifest.
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=data_dir,
+                prefix=".valid_episodes_",
+                suffix=".tmp",
+                delete=False
+            ) as file:
+                json.dump(
+                    valid_manifest,
+                    file,
+                    indent=2
+                )
+            Path(file.name).replace(cache_path)
+            logging.info(
+                "Saved %s: %d valid episodes, %d skipped.",
+                cache_path,
+                len(self._episodes),
+                len(self.skipped_episodes)
+            )
 
     def __len__(self) -> int:
         return len(self._index)
