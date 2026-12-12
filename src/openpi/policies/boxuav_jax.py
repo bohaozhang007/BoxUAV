@@ -1,4 +1,4 @@
-"""Local setting1 inference without importing training or PyTorch components."""
+"""Checkpoint-driven BoxUAV inference without training or PyTorch dependencies."""
 
 import json
 import math
@@ -73,14 +73,10 @@ def create_policy(
     if saved["name"] != "boxuav_pi05":
         raise ValueError(f"Expected boxuav_pi05, got {saved['name']}")
     config = Pi0Config(**saved["model"])
-    if (
-        not config.pi05 or
-        config.use_depth or
-        config.depth_only or
-        config.rgb_roi_grid_size != 0
-    ):
-        raise ValueError("This inference entry point requires a pi05 setting1 RGB checkpoint.")
-    asset_id = saved["data"]["assets"]["asset_id"] or saved["data"]["repo_id"]
+    if not config.pi05:
+        raise ValueError("Expected a pi05 checkpoint.")
+    data = saved["data"]
+    asset_id = data["assets"]["asset_id"] or data["repo_id"]
     norm_stats = normalize.load(checkpoint_dir / "assets" / asset_id)
     tokenizer = PaligemmaTokenizer(
         config.max_token_len,
@@ -92,7 +88,12 @@ def create_policy(
     return Policy(
         model,
         transforms=[
-            BoxUAVInputs(use_depth=False),
+            BoxUAVInputs(
+                use_depth=config.use_depth,
+                depth_only=config.depth_only,
+                depth_min=data["depth_min"],
+                depth_max=data["depth_max"]
+            ),
             transforms.Normalize(
                 norm_stats,
                 use_quantiles=True
@@ -101,7 +102,7 @@ def create_policy(
                 224,
                 224
             ),
-            DrawBoxes(),
+            DrawBoxes(enabled=not config.depth_only),
             transforms.TokenizePrompt(
                 tokenizer,
                 discrete_state_input=config.discrete_state_input
@@ -115,5 +116,5 @@ def create_policy(
             ),
             BoxUAVOutputs(),
         ],
-        metadata={"use_depth": False, "action_horizon": config.action_horizon},
+        metadata={"use_depth": config.use_depth, "action_horizon": config.action_horizon},
     )

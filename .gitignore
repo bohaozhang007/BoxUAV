@@ -177,6 +177,7 @@ cython_debug/
 .ruff_cache/
 /artifacts/
 /outputs/
+/eval_results/
 /logs/
 /datasets/
 /.runtime/

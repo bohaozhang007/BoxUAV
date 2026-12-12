@@ -1,8 +1,9 @@
-"""Local pi05 setting1 server; start with scripts/run_jax_local.sh.
+"""Shared BoxUAV pi05 JAX server for simulation and onboard inference.
 
 GET /health reports model readiness. POST /reset starts a new target episode.
 POST /predict uses the evaluation protocol: base64 image, pixel xyxy box, and
-world pose [x_cm, y_cm, z_cm, yaw_deg]. Returns body-frame actions in m/rad.
+world pose [x_cm, y_cm, z_cm, yaw_deg]. Include depth_mm when requested by
+/reset. Returns body-frame actions in m/rad.
 One local client owns the episode; requests and inference execute serially.
 """
 
@@ -25,9 +26,8 @@ class PolicySession:
         self,
         policy
     ):
-        if policy.metadata["use_depth"]:
-            raise ValueError("This server requires setting1 RGB inference")
         self.policy = policy
+        self.use_depth = policy.metadata["use_depth"]
         self.horizon = int(policy.metadata["action_horizon"])
         if self.horizon < 2:
             raise ValueError("At least two predicted actions are required")
@@ -55,7 +55,7 @@ class PolicySession:
             (224, 224, 3),
             dtype=np.uint8
         )
-        self.infer({
+        inputs = {
             "reference_rgb": frame,
             "current_rgb": frame.copy(),
             "reference_box": np.asarray([56, 56, 168, 168]),
@@ -64,7 +64,15 @@ class PolicySession:
                 4,
                 dtype=np.float32
             ),
-        })
+        }
+        if self.use_depth:
+            depth = np.ones(
+                frame.shape[:2],
+                dtype=np.float32
+            )
+            inputs["reference_depth"] = depth
+            inputs["current_depth"] = depth
+        self.infer(inputs)
         self.ready = True
         logging.info(
             "event=warmup_finished elapsed_s=%.3f",
@@ -81,7 +89,7 @@ class PolicySession:
         )
         return {
             "status": "success",
-            "metadata": {"use_depth": False, "action_horizon": self.horizon},
+            "metadata": self.policy.metadata,
         }
 
     def predict(
@@ -90,7 +98,7 @@ class PolicySession:
     ) -> dict:
         current = read_frame(
             data,
-            use_depth=False
+            use_depth=self.use_depth
         )
         first = current if self.reference is None else self.reference
         state = relative_state(
@@ -106,13 +114,17 @@ class PolicySession:
             state.tolist()
         )
         started = time.perf_counter()
-        actions = self.infer({
+        inputs = {
             "reference_rgb": first["rgb"],
             "current_rgb": current["rgb"],
             "reference_box": first["box"],
             "target_box": current["box"],
             "state": state,
-        })
+        }
+        if self.use_depth:
+            inputs["reference_depth"] = first["depth"]
+            inputs["current_depth"] = current["depth"]
+        actions = self.infer(inputs)
         self.reference = first
         self.round += 1
         logging.info(
@@ -147,7 +159,7 @@ def create_app(session: PolicySession) -> Flask:
         return jsonify(
             status="success" if session.ready else "not_ready",
             ready=session.ready,
-            metadata={"use_depth": False, "action_horizon": session.horizon}
+            metadata=session.policy.metadata
         ), 200 if session.ready else 503
 
     @app.post("/reset")
@@ -201,7 +213,8 @@ def main():
     parser.add_argument(
         "--checkpoint-dir",
         type=Path,
-        required=True
+        default=Path(__file__).resolve().parents[1] / "checkpoints/boxuav_pi05/demo2_setting1/48972",
+        help="BoxUAV checkpoint directory (default: demo2_setting1/48972)"
     )
     parser.add_argument(
         "--machine",

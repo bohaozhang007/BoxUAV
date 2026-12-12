@@ -1,4 +1,4 @@
-"""Run a synthetic setting1 observation locally; no vehicle commands are sent."""
+"""Test a BoxUAV checkpoint on a synthetic observation with optional depth."""
 
 import argparse
 import json
@@ -22,7 +22,8 @@ def main():
     parser.add_argument(
         "--checkpoint-dir",
         type=Path,
-        required=True
+        default=Path(__file__).resolve().parents[1] / "checkpoints/boxuav_pi05/demo2_setting1/48972",
+        help="BoxUAV checkpoint directory (default: demo2_setting1/48972)"
     )
     parser.add_argument(
         "--machine",
@@ -47,7 +48,7 @@ def main():
         raise RuntimeError("GPU backend is required; refusing a CPU-only smoke test.")
     start = time.perf_counter()
     print(
-        "Loading setting1 checkpoint...",
+        f"Loading checkpoint {args.checkpoint_dir}...",
         flush=True
     )
     policy = create_policy(
@@ -76,6 +77,13 @@ def main():
             dtype=np.float32
         ),
     }
+    if policy.metadata["use_depth"]:
+        depth = np.ones(
+            frame.shape[:2],
+            dtype=np.float32
+        )
+        observation["reference_depth"] = depth
+        observation["current_depth"] = depth
     for index in range(args.runs):
         start = time.perf_counter()
         result = policy.infer(observation)
@@ -94,11 +102,12 @@ def main():
             }),
             flush=True
         )
-    unwanted = [name for name in ("torch", "transformers", "lerobot", "tensorflow", "wandb") if name in sys.modules]
+    # array_typing optionally imports torch when installed in a shared environment.
+    unwanted = [name for name in ("transformers", "lerobot", "tensorflow", "wandb") if name in sys.modules]
     if unwanted:
         raise RuntimeError(f"Unexpected inference dependencies imported: {unwanted}")
     print(
-        "PASS: finite action chunk on GPU; no training/PyTorch dependencies imported.",
+        "PASS: finite action chunk on JAX GPU.",
         flush=True
     )
 
