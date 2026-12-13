@@ -70,7 +70,7 @@ def main():
     parser.add_argument(
         "--demo3",
         action="store_true",
-        help="Evaluate RGB-only outdoor vehicle tasks using the local TJK simulator"
+        help="Evaluate outdoor vehicle tasks using the local TJK simulator"
     )
     parser.add_argument(
         "--preloaded",
@@ -140,8 +140,6 @@ def main():
     if args.preloaded and not args.demo3:
         parser.error("--preloaded requires --demo3")
     if args.demo3:
-        if args.depth_weights is not None:
-            parser.error("--demo3 only supports RGB, omit --depth-weights")
         configs = {}
         if args.preloaded:
             default_split = Path(__file__).resolve().parents[3] / "data/demo3/val"
@@ -276,13 +274,15 @@ def _evaluate(
     def predict_depth_mm(rgb):
         nonlocal depth
         if depth is None:
-            from acquisition.bootstrap import ROOT
             from openpi_client.boxuav_depth import GymDepth
 
-            dataset_weights = tasks[0].episode_dir.parents[2] / "depth_yolo26n/yolo26n-depth.pt"
-            weights = args.depth_weights or (
-                dataset_weights if dataset_weights.is_file() else ROOT / "weights/yolo26n-depth.pt"
-            )
+            weights = args.depth_weights
+            if weights is None:
+                weights = tasks[0].episode_dir.parents[2] / "depth_yolo26n/yolo26n-depth.pt"
+                if not weights.is_file():
+                    from acquisition.bootstrap import ROOT
+
+                    weights = ROOT / "weights/yolo26n-depth.pt"
             depth = GymDepth(weights)
         return depth.predict_mm(rgb)
 
@@ -335,7 +335,7 @@ def _evaluate(
                     get_box,
                     demo3=args.demo3,
                     frame_dir=frame_dir,
-                    predict_depth_mm=None if args.demo3 else predict_depth_mm,
+                    predict_depth_mm=predict_depth_mm,
                     server_url=server_url,
                     max_steps=args.max_steps
                 )

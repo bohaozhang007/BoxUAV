@@ -17,6 +17,7 @@ from openpi.policies.boxuav_policy import BoxUAVOutputs
 from openpi.policies.boxuav_policy import DrawBoxes
 from openpi.policies.policy import Policy
 from openpi.shared import normalize
+from openpi.shared.boxuav_checkpoint import policy_metadata
 
 
 def _restore_params(params_path: Path):
@@ -117,10 +118,9 @@ def create_policy(
             ),
             BoxUAVOutputs(),
         ],
-        metadata={
-            "exp_name": saved.get("exp_name"),
-            "checkpoint_step": metadata.get("step"),
-            "use_depth": config.use_depth,
-            "action_horizon": config.action_horizon,
-        },
+        metadata=policy_metadata(
+            checkpoint_dir,
+            metadata,
+            config
+        ),
     )

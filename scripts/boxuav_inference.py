@@ -3,22 +3,48 @@
 import argparse
 import base64
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
+from openpi.shared.boxuav_checkpoint import checkpoint_path
+
+
+def _checkpoint_arg(value: str) -> Path:
+    path = Path(value).expanduser()
+    if path.parts and path.parts[0] == "boxuav_pi05":
+        return checkpoint_path(value)
+    return path
+
+
+def _config_checkpoint(value: str) -> Path:
+    try:
+        directory = json.loads(Path(value).expanduser().read_text())["vla_config"]["checkpoint_dir"]
+        return checkpoint_path(directory)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(f"Invalid vla_config.checkpoint_dir in {value}: {error}") from error
+
 
 def add_policy_arguments(
     parser: argparse.ArgumentParser,
     machines=("zhongguancun", "dji")
 ):
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "--checkpoint-dir",
-        type=Path,
-        default=Path(__file__).resolve().parents[1] / "checkpoints/boxuav_pi05/demo2_setting1/48972",
-        help="BoxUAV checkpoint directory (default: demo2_setting1/48972)"
+        type=_checkpoint_arg,
+        default=checkpoint_path("boxuav_pi05/demo2_setting1/48972"),
+        help="Checkpoint path or boxuav_pi05/... relative to BoxUAV/checkpoints"
+    )
+    source.add_argument(
+        "--config",
+        dest="checkpoint_dir",
+        metavar="JSON",
+        type=_config_checkpoint,
+        help="Read vla_config.checkpoint_dir from this JSON file"
     )
     parser.add_argument(
         "--machine",

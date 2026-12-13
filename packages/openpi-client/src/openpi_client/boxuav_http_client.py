@@ -46,6 +46,18 @@ def _encode_png(pixels: np.ndarray) -> str:
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
+def model_metadata(server_url: str = DEFAULT_SERVER_URL) -> dict:
+    """Read the active model before the client chooses an episode prompt."""
+    with urlopen(
+        server_url.rstrip("/") + "/health",
+        timeout=5
+    ) as response:
+        result = json.load(response)
+    if result["status"] != "success" or not result["ready"]:
+        raise RuntimeError("BoxUAV model is not ready")
+    return result["metadata"]
+
+
 def reset_model(
     server_url: str = DEFAULT_SERVER_URL,
     *,

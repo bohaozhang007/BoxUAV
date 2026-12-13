@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 from openpi_client.boxuav_geometry import score_endpoint
 from openpi_client.boxuav_http_client import DEFAULT_SERVER_URL
+from openpi_client.boxuav_http_client import model_metadata
 from openpi_client.boxuav_http_client import predict
 from openpi_client.boxuav_http_client import reset_model
 from PIL import Image
@@ -69,15 +70,24 @@ def run_episode(
     """
     if max_steps < 1:
         raise ValueError("max_steps must be positive")
-    if demo3 and not task.prompt:
-        raise ValueError("demo3 requires an episode prompt")
+    # The simulator controls scene reset and scoring. The active checkpoint
+    # selects the language convention, even when evaluating across datasets.
+    model = model_metadata(server_url)
+    if model["demo"] == 3:
+        prompt = task.prompt
+        if not prompt or not prompt.strip():
+            raise ValueError("The Demo3 checkpoint needs a task prompt")
+    elif model["demo"] == 2:
+        prompt = None
+    else:
+        raise ValueError(f"Unknown BoxUAV demo: {model['demo']}")
     checkpoint = reset_model(
         server_url,
-        prompt=task.prompt
+        prompt=prompt
     )
+    if checkpoint != model:
+        raise RuntimeError("BoxUAV checkpoint changed between /health and /reset")
     use_depth = checkpoint["use_depth"]
-    if demo3 and use_depth:
-        raise ValueError("demo3 requires an RGB-only checkpoint")
     if use_depth and predict_depth_mm is None:
         raise ValueError("The server requires depth; supply predict_depth_mm")
     if demo3:
