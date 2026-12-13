@@ -2,8 +2,6 @@
 
 import argparse
 import json
-import os
-from pathlib import Path
 import resource
 import sys
 import time
@@ -15,26 +13,18 @@ from openpi.models.tokenizer import PALIGEMMA_TOKENIZER_PATHS
 from openpi.policies.boxuav_jax import create_policy
 from openpi.shared.jetson import enable_gpu_discovery
 
+if __package__:
+    from . import boxuav_inference
+else:
+    import boxuav_inference
+
 
 def main():
     enable_gpu_discovery()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--checkpoint-dir",
-        type=Path,
-        default=Path(__file__).resolve().parents[1] / "checkpoints/boxuav_pi05/demo2_setting1/48972",
-        help="BoxUAV checkpoint directory (default: demo2_setting1/48972)"
-    )
-    parser.add_argument(
-        "--machine",
-        choices=tuple(PALIGEMMA_TOKENIZER_PATHS),
-        default=os.environ.get("OPENPI_MACHINE") or "dji",
-        help="Tokenizer resource preset (default: OPENPI_MACHINE or dji)."
-    )
-    parser.add_argument(
-        "--tokenizer-path",
-        type=Path,
-        help="Override the tokenizer resource path."
+    boxuav_inference.add_policy_arguments(
+        parser,
+        machines=tuple(PALIGEMMA_TOKENIZER_PATHS)
     )
     parser.add_argument(
         "--runs",
@@ -67,23 +57,10 @@ def main():
         size=(224, 224, 3),
         dtype=np.uint8
     )
-    observation = {
-        "reference_rgb": frame,
-        "current_rgb": frame.copy(),
-        "reference_box": np.asarray([56, 56, 168, 168]),
-        "target_box": np.asarray([56, 56, 168, 168]),
-        "state": np.zeros(
-            4,
-            dtype=np.float32
-        ),
-    }
-    if policy.metadata["use_depth"]:
-        depth = np.ones(
-            frame.shape[:2],
-            dtype=np.float32
-        )
-        observation["reference_depth"] = depth
-        observation["current_depth"] = depth
+    observation = boxuav_inference.synthetic_observation(
+        frame,
+        policy.metadata["use_depth"]
+    )
     for index in range(args.runs):
         start = time.perf_counter()
         result = policy.infer(observation)

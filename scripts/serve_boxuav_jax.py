@@ -10,8 +10,6 @@ One local client owns the episode; requests and inference execute serially.
 
 import argparse
 import logging
-import os
-from pathlib import Path
 import time
 
 from flask import Flask
@@ -19,8 +17,15 @@ from flask import jsonify
 from flask import request
 import numpy as np
 from openpi_client.boxuav_geometry import relative_state
-from serve_boxuav_eval import read_frame
 from werkzeug.exceptions import HTTPException
+
+if __package__:
+    from . import boxuav_inference
+else:
+    import boxuav_inference
+
+# Preserve the decoder import used by existing server callers.
+read_frame = boxuav_inference.read_frame
 
 
 class PolicySession:
@@ -58,23 +63,10 @@ class PolicySession:
             (224, 224, 3),
             dtype=np.uint8
         )
-        inputs = {
-            "reference_rgb": frame,
-            "current_rgb": frame.copy(),
-            "reference_box": np.asarray([56, 56, 168, 168]),
-            "target_box": np.asarray([56, 56, 168, 168]),
-            "state": np.zeros(
-                4,
-                dtype=np.float32
-            ),
-        }
-        if self.use_depth:
-            depth = np.ones(
-                frame.shape[:2],
-                dtype=np.float32
-            )
-            inputs["reference_depth"] = depth
-            inputs["current_depth"] = depth
+        inputs = boxuav_inference.synthetic_observation(
+            frame,
+            self.use_depth
+        )
         self.infer(inputs)
         self.ready = True
         logging.info(
@@ -141,14 +133,16 @@ class PolicySession:
         actions = self.infer(inputs)
         self.reference = first
         self.round += 1
+        elapsed = time.perf_counter() - started
+        chunk = actions.tolist()
         logging.info(
             "event=inference_finished episode=%d round=%d elapsed_s=%.3f actions=%s",
             self.episode,
             self.round,
-            time.perf_counter() - started,
-            actions.tolist()
+            elapsed,
+            chunk
         )
-        return {"status": "success", "action": actions.tolist()}
+        return {"status": "success", "action": chunk}
 
 
 def create_app(session: PolicySession) -> Flask:
@@ -224,21 +218,7 @@ def create_app(session: PolicySession) -> Flask:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--checkpoint-dir",
-        type=Path,
-        default=Path(__file__).resolve().parents[1] / "checkpoints/boxuav_pi05/demo2_setting1/48972",
-        help="BoxUAV checkpoint directory (default: demo2_setting1/48972)"
-    )
-    parser.add_argument(
-        "--machine",
-        choices=("zhongguancun", "dji"),
-        default=os.environ.get("OPENPI_MACHINE") or "dji"
-    )
-    parser.add_argument(
-        "--tokenizer-path",
-        type=Path
-    )
+    boxuav_inference.add_policy_arguments(parser)
     parser.add_argument(
         "--port",
         type=int,
