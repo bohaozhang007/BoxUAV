@@ -1,6 +1,7 @@
 """Shared BoxUAV pi05 JAX server for simulation and onboard inference.
 
-GET /health reports model readiness. POST /reset starts a new target episode.
+GET /health reports model readiness. POST /reset starts an episode with an
+optional prompt that applies to every prediction until the next reset.
 POST /predict uses the evaluation protocol: base64 image, pixel xyxy box, and
 world pose [x_cm, y_cm, z_cm, yaw_deg]. Include depth_mm when requested by
 /reset. Returns body-frame actions in m/rad.
@@ -13,12 +14,13 @@ import os
 from pathlib import Path
 import time
 
-from flask import Flask, jsonify, request
+from flask import Flask
+from flask import jsonify
+from flask import request
 import numpy as np
 from openpi_client.boxuav_geometry import relative_state
-from werkzeug.exceptions import HTTPException
-
 from serve_boxuav_eval import read_frame
+from werkzeug.exceptions import HTTPException
 
 
 class PolicySession:
@@ -32,6 +34,7 @@ class PolicySession:
         if self.horizon < 2:
             raise ValueError("At least two predicted actions are required")
         self.reference = None
+        self.prompt = None
         self.episode = 0
         self.round = 0
         self.ready = False
@@ -79,8 +82,17 @@ class PolicySession:
             time.perf_counter() - started
         )
 
-    def reset(self) -> dict:
+    def reset(
+        self,
+        prompt: str | None = None
+    ) -> dict:
+        if prompt is not None and (not isinstance(
+            prompt,
+            str
+        ) or not prompt.strip()):
+            raise ValueError("prompt must be a nonempty string")
         self.reference = None
+        self.prompt = prompt
         self.episode += 1
         self.round = 0
         logging.info(
@@ -121,6 +133,8 @@ class PolicySession:
             "target_box": current["box"],
             "state": state,
         }
+        if self.prompt is not None:
+            inputs["prompt"] = self.prompt
         if self.use_depth:
             inputs["reference_depth"] = first["depth"]
             inputs["current_depth"] = current["depth"]
@@ -164,7 +178,7 @@ def create_app(session: PolicySession) -> Flask:
 
     @app.post("/reset")
     def reset():
-        return jsonify(session.reset())
+        return jsonify(session.reset(request.get_json().get("prompt")))
 
     @app.post("/predict")
     def predict():
@@ -241,6 +255,7 @@ def main():
         format="%(asctime)s %(levelname)s %(message)s"
     )
     import jax
+
     from openpi.policies.boxuav_jax import create_policy
     from openpi.shared.jetson import enable_gpu_discovery
 

@@ -1,8 +1,9 @@
-"""Read Gym3600 validation episodes from disk in manifest order."""
+"""Read BoxUAV validation episodes from disk in manifest order."""
 
 from dataclasses import dataclass
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
+from pathlib import PurePosixPath
 from zipfile import ZipFile
 
 
@@ -18,6 +19,7 @@ class GymTask:
     reference_endpoint: tuple[float, float, float, float]
     # Pixel xyxy, with exclusive right and bottom edges.
     first_box: tuple[int, int, int, int]
+    prompt: str | None = None
 
 
 def _pose(frame: dict) -> tuple[float, float, float, float]:
@@ -82,3 +84,46 @@ def load_val_split(archive_path: Path) -> tuple[dict[str, dict], list[GymTask]]:
         )
         tasks.append(task)
     return configs, tasks
+
+
+def _demo3_pose(frame: dict) -> tuple[float, float, float, float]:
+    x, y, z = frame["drone_position_world_m"]
+    return x * 100, y * 100, z * 100, frame["drone_rotation_pyr_deg"][1]
+
+
+def load_demo3_tasks(root: Path) -> list[GymTask]:
+    """Read vehicle tasks with the requested descent fixed for each episode."""
+    tasks = []
+    for entry in json.loads((root / "episodes.json").read_bytes()):
+        if entry["split"] != "val":
+            raise ValueError(f"Expected a validation split, found {entry['split']!r}")
+        episode = root / entry["episode"]
+        metadata = json.loads((episode / "metadata.json").read_bytes())
+        frames = [json.loads(line) for line in (episode / "frames.jsonl").read_bytes().splitlines() if line.strip()]
+        if (
+            metadata["episode_id"] != entry["episode_id"] or
+            metadata["map_name"] != entry["map_name"] or
+            metadata["target_vehicle_id"] != entry["target_vehicle_id"] or
+            len(frames) != entry["frames"] or
+            len(frames) < 2
+        ):
+            raise ValueError(f"Episode does not match its manifest entry: {episode}")
+
+        descent = entry["start_height_m"] - entry["end_height_m"]
+        if abs(descent) < 0.5:
+            prompt = "Approach the vehicle in the bounding box while maintaining altitude."
+        else:
+            prompt = f"Approach the vehicle in the bounding box while descending by {round(descent)} meters."
+        task = GymTask(
+            episode_id=entry["episode_id"],
+            episode_dir=episode,
+            family=entry["map_name"],
+            target_actor=metadata["geometry"]["actor_name"],
+            target_height_offset_m=0.0,
+            start_pose=_demo3_pose(frames[0]),
+            reference_endpoint=_demo3_pose(frames[-1]),
+            first_box=tuple(frames[0]["vehicle_bbox_xyxy_px"]),
+            prompt=prompt
+        )
+        tasks.append(task)
+    return tasks

@@ -46,11 +46,15 @@ def _encode_png(pixels: np.ndarray) -> str:
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-def reset_model(server_url: str = DEFAULT_SERVER_URL) -> dict:
-    """Start an episode and return the loaded checkpoint's metadata."""
+def reset_model(
+    server_url: str = DEFAULT_SERVER_URL,
+    *,
+    prompt: str | None = None
+) -> dict:
+    """Start an episode with an optional instruction and return checkpoint metadata."""
     result = _post(
         server_url.rstrip("/") + "/reset",
-        {},
+        {"prompt": prompt} if prompt is not None else {},
         10
     )
     return result["metadata"]

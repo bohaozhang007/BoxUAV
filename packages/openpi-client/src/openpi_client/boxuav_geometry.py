@@ -77,7 +77,9 @@ def action_target_pose(
 
 def score_endpoint(
     final_pose,
-    reference_endpoint
+    reference_endpoint,
+    *,
+    demo3: bool = False
 ) -> dict:
     """Score the last measured pose against the episode's demonstration endpoint."""
     final = _vector4(
@@ -90,8 +92,9 @@ def score_endpoint(
     )
     position_error_m = float(np.linalg.norm(final[:3] - reference[:3]) / 100.0)
     yaw_error_deg = float(abs(_wrap_degrees(final[3] - reference[3])))
+    position_threshold_m = 3.0 if demo3 else 0.5
     return {
         "position_error_m": position_error_m,
         "yaw_error_deg": yaw_error_deg,
-        "success": position_error_m <= 0.5 and yaw_error_deg <= 30.0,
+        "success": position_error_m <= position_threshold_m and yaw_error_deg <= 10.0,
     }

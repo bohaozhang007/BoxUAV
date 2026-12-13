@@ -1,4 +1,4 @@
-"""Run one Gym3600 approach episode against the BoxUAV HTTP server."""
+"""Run one simulation episode against the BoxUAV HTTP server."""
 
 from collections.abc import Callable
 import json
@@ -6,10 +6,12 @@ from pathlib import Path
 
 import numpy as np
 from openpi_client.boxuav_geometry import score_endpoint
-from openpi_client.boxuav_http_client import DEFAULT_SERVER_URL, predict, reset_model
-from PIL import Image, ImageDraw
+from openpi_client.boxuav_http_client import DEFAULT_SERVER_URL
+from openpi_client.boxuav_http_client import predict
+from openpi_client.boxuav_http_client import reset_model
+from PIL import Image
+from PIL import ImageDraw
 
-from .gym3600_simulator import Gym3600Simulator
 from .gym3600_tasks import GymTask
 
 
@@ -50,10 +52,11 @@ def _save_frame(
 
 
 def run_episode(
-    sim: Gym3600Simulator,
+    sim,
     task: GymTask,
     get_box: Callable,
     *,
+    demo3: bool = False,
     frame_dir: Path | None = None,
     predict_depth_mm: Callable | None = None,
     server_url: str = DEFAULT_SERVER_URL,
@@ -66,15 +69,25 @@ def run_episode(
     """
     if max_steps < 1:
         raise ValueError("max_steps must be positive")
-    checkpoint = reset_model(server_url)
+    if demo3 and not task.prompt:
+        raise ValueError("demo3 requires an episode prompt")
+    checkpoint = reset_model(
+        server_url,
+        prompt=task.prompt
+    )
     use_depth = checkpoint["use_depth"]
+    if demo3 and use_depth:
+        raise ValueError("demo3 requires an RGB-only checkpoint")
     if use_depth and predict_depth_mm is None:
         raise ValueError("The server requires depth; supply predict_depth_mm")
-    objects = json.loads((task.episode_dir / "objects.json").read_bytes())
-    rgb, pose = sim.reset_task(
-        task,
-        objects
-    )
+    if demo3:
+        rgb, pose = sim.reset_task(task)
+    else:
+        objects = json.loads((task.episode_dir / "objects.json").read_bytes())
+        rgb, pose = sim.reset_task(
+            task,
+            objects
+        )
     start_pose = pose.copy()
     box = get_box(
         rgb,
@@ -143,6 +156,7 @@ def run_episode(
         "final_pose": pose.tolist(),
         **score_endpoint(
             pose,
-            task.reference_endpoint
+            task.reference_endpoint,
+            demo3=demo3
         ),
     }

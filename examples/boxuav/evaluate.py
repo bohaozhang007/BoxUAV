@@ -1,8 +1,10 @@
-"""Run Gym3600 evaluation with one simulator and VLA endpoint per worker."""
+"""Evaluate BoxUAV on Gym3600 or preloaded demo3 outdoor scenes."""
 
 import argparse
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 from importlib import import_module
 from itertools import groupby
@@ -14,12 +16,11 @@ from pathlib import Path
 import subprocess
 from urllib.parse import urlsplit
 
-from acquisition.bootstrap import ROOT
 import imageio_ffmpeg
-from openpi_client.boxuav_depth import GymDepth
 from openpi_client.boxuav_http_client import DEFAULT_SERVER_URL
 
-from .gym3600_simulator import Gym3600Simulator
+from .demo3_simulator import Demo3Simulator
+from .gym3600_tasks import load_demo3_tasks
 from .gym3600_tasks import load_val_split
 from .rollout import run_episode
 
@@ -61,9 +62,19 @@ def _encode_video(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--demo3",
+        action="store_true",
+        help="Evaluate RGB-only vehicle tasks from data/demo3/val"
+    )
+    parser.add_argument(
+        "--unrealcv-port",
+        type=int,
+        default=10560,
+        help="Demo3 local base port. Worker i uses base + 2*i for ModularNeighborhood and the next port for DowntownWest."
+    )
+    parser.add_argument(
         "--val-split",
-        type=Path,
-        default=ROOT / "outputs/complete/demo2/gym_demo2_val600_20261208"
+        type=Path
     )
     parser.add_argument(
         "--output",
@@ -116,7 +127,17 @@ def main():
     args = parser.parse_args()
     if args.max_steps < 1 or (args.limit is not None and args.limit < 1):
         parser.error("--limit and --max-steps must be positive")
-    configs, tasks = load_val_split(args.val_split)
+    if args.demo3:
+        if args.depth_weights is not None:
+            parser.error("--demo3 only supports RGB, omit --depth-weights")
+        if args.unrealcv_port < 1 or args.unrealcv_port + 2 * args.num_workers - 1 > 65535:
+            parser.error("--unrealcv-port must leave room for two ports per worker")
+        configs = {}
+        tasks = load_demo3_tasks(args.val_split or Path(__file__).resolve().parents[3] / "data/demo3/val")
+    else:
+        from acquisition.bootstrap import ROOT
+
+        configs, tasks = load_val_split(args.val_split or ROOT / "outputs/complete/demo2/gym_demo2_val600_20261208")
     tasks = tasks[:args.limit]
     if not 1 <= args.num_workers <= len(tasks):
         parser.error(f"--num-workers must be between 1 and {len(tasks)}")
@@ -191,6 +212,27 @@ def _run_worker(
         )
 
 
+@contextmanager
+def _demo3_simulator(
+    family: str,
+    base_port: int
+):
+    from unrealcv import Client
+
+    port = base_port + {"ModularNeighborhood": 0, "DowntownWest": 1}[family]
+    client = Client(("127.0.0.1", port))
+    try:
+        client.connect()
+        if not client.isconnected():
+            raise ConnectionError(f"Cannot connect to {family} on UnrealCV port {port}")
+        yield Demo3Simulator(
+            client,
+            family
+        )
+    finally:
+        client.disconnect()
+
+
 def _evaluate(
     args,
     worker_id,
@@ -204,13 +246,21 @@ def _evaluate(
         from .sam2_boxes import Sam2Boxes
 
         get_box = Sam2Boxes(args.sam2_weights).get_box
-    dataset_weights = tasks[0].episode_dir.parents[2] / "depth_yolo26n/yolo26n-depth.pt"
-    weights = args.depth_weights or (dataset_weights if dataset_weights.is_file() else ROOT / "weights/yolo26n-depth.pt")
+    if args.demo3:
+        # Group only after applying the manifest limit and assigning each worker's tasks.
+        tasks.sort(key=attrgetter("family"))
     depth = None
 
     def predict_depth_mm(rgb):
         nonlocal depth
         if depth is None:
+            from acquisition.bootstrap import ROOT
+            from openpi_client.boxuav_depth import GymDepth
+
+            dataset_weights = tasks[0].episode_dir.parents[2] / "depth_yolo26n/yolo26n-depth.pt"
+            weights = args.depth_weights or (
+                dataset_weights if dataset_weights.is_file() else ROOT / "weights/yolo26n-depth.pt"
+            )
             depth = GymDepth(weights)
         return depth.predict_mm(rgb)
 
@@ -235,21 +285,33 @@ def _evaluate(
         tasks,
         key=attrgetter("family")
     ):
-        config = configs[family]
-        # UnrealCV caches the scene assets per port. Keep each family on its own eval port.
-        config["runtime"]["base_port"] = {"bolts": 10560, "balls": 10561}[family] + 2 * worker_id
-        with Gym3600Simulator(
-            config,
-            output / family
-        ) as sim:
+        if args.demo3:
+            simulator = _demo3_simulator(
+                family,
+                args.unrealcv_port + 2 * worker_id
+            )
+            fps = 5  # demo3 logical_control_dt_s = 0.2
+        else:
+            from .gym3600_simulator import Gym3600Simulator
+
+            config = configs[family]
+            # UnrealCV caches the scene assets per port. Keep each family on its own eval port.
+            config["runtime"]["base_port"] = {"bolts": 10560, "balls": 10561}[family] + 2 * worker_id
+            simulator = Gym3600Simulator(
+                config,
+                output / family
+            )
+            fps = config["runtime"]["video_fps"]
+        with simulator as sim:
             for task in group:
                 frame_dir = output / "frames" / task.episode_id
                 result = run_episode(
                     sim,
                     task,
                     get_box,
+                    demo3=args.demo3,
                     frame_dir=frame_dir,
-                    predict_depth_mm=predict_depth_mm,
+                    predict_depth_mm=None if args.demo3 else predict_depth_mm,
                     server_url=server_url,
                     max_steps=args.max_steps
                 )
@@ -268,7 +330,7 @@ def _evaluate(
                     _encode_video,
                     frame_dir,
                     videos / f"{task.episode_id}.mp4",
-                    config["runtime"]["video_fps"]
+                    fps
                 ))
                 successes += int(result["success"])
                 stops[result["stop_reason"]] += 1
