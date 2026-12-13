@@ -1,4 +1,4 @@
-"""Evaluate BoxUAV on Gym3600 or preloaded demo3 outdoor scenes."""
+"""Evaluate BoxUAV on Gym3600 or demo3 outdoor scenes."""
 
 import argparse
 from collections import Counter
@@ -16,13 +16,19 @@ from pathlib import Path
 import subprocess
 from urllib.parse import urlsplit
 
-import imageio_ffmpeg
 from openpi_client.boxuav_http_client import DEFAULT_SERVER_URL
 
 from .demo3_simulator import Demo3Simulator
+from .demo3_simulator import local_demo3_simulator
 from .gym3600_tasks import load_demo3_tasks
 from .gym3600_tasks import load_val_split
 from .rollout import run_episode
+
+try:
+    import imageio_ffmpeg
+except ModuleNotFoundError:
+    import acquisition.bootstrap  # noqa: F401 - adds PointUAV's vendored ffmpeg to sys.path
+    import imageio_ffmpeg
 
 
 def _write_json(
@@ -64,7 +70,12 @@ def main():
     parser.add_argument(
         "--demo3",
         action="store_true",
-        help="Evaluate RGB-only vehicle tasks from data/demo3/val"
+        help="Evaluate RGB-only outdoor vehicle tasks using the local TJK simulator"
+    )
+    parser.add_argument(
+        "--preloaded",
+        action="store_true",
+        help="With --demo3, connect to already paused maps with their fleets loaded"
     )
     parser.add_argument(
         "--unrealcv-port",
@@ -101,8 +112,7 @@ def main():
     parser.add_argument(
         "--num-workers",
         type=int,
-        default=1,
-        help="Number of independent simulator processes"
+        help="Number of independent simulator processes (default: 4 for demo2, 2 for demo3, capped by episode count)"
     )
     parser.add_argument(
         "--worker-id",
@@ -127,20 +137,33 @@ def main():
     args = parser.parse_args()
     if args.max_steps < 1 or (args.limit is not None and args.limit < 1):
         parser.error("--limit and --max-steps must be positive")
+    if args.preloaded and not args.demo3:
+        parser.error("--preloaded requires --demo3")
     if args.demo3:
         if args.depth_weights is not None:
             parser.error("--demo3 only supports RGB, omit --depth-weights")
-        if args.unrealcv_port < 1 or args.unrealcv_port + 2 * args.num_workers - 1 > 65535:
-            parser.error("--unrealcv-port must leave room for two ports per worker")
         configs = {}
-        tasks = load_demo3_tasks(args.val_split or Path(__file__).resolve().parents[3] / "data/demo3/val")
+        if args.preloaded:
+            default_split = Path(__file__).resolve().parents[3] / "data/demo3/val"
+        else:
+            from acquisition.bootstrap import ROOT
+
+            default_split = ROOT / "outputs/complete/outdoor_combined6600_20261211/split_6600_600_20261211/val"
+        tasks = load_demo3_tasks(args.val_split or default_split)
     else:
         from acquisition.bootstrap import ROOT
 
         configs, tasks = load_val_split(args.val_split or ROOT / "outputs/complete/demo2/gym_demo2_val600_20261208")
     tasks = tasks[:args.limit]
+    if args.num_workers is None:
+        args.num_workers = min(
+            2 if args.demo3 else 4,
+            len(tasks)
+        )
     if not 1 <= args.num_workers <= len(tasks):
         parser.error(f"--num-workers must be between 1 and {len(tasks)}")
+    if args.demo3 and (args.unrealcv_port < 1 or args.unrealcv_port + 2 * args.num_workers - 1 > 65535):
+        parser.error("--unrealcv-port must leave room for two ports per worker")
     if args.worker_id is not None and not 0 <= args.worker_id < args.num_workers:
         parser.error("--worker-id must be in [0, num-workers)")
     run_worker = partial(
@@ -213,13 +236,12 @@ def _run_worker(
 
 
 @contextmanager
-def _demo3_simulator(
+def _preloaded_demo3_simulator(
     family: str,
-    base_port: int
+    port: int
 ):
     from unrealcv import Client
 
-    port = base_port + {"ModularNeighborhood": 0, "DowntownWest": 1}[family]
     client = Client(("127.0.0.1", port))
     try:
         client.connect()
@@ -286,9 +308,11 @@ def _evaluate(
         key=attrgetter("family")
     ):
         if args.demo3:
-            simulator = _demo3_simulator(
+            port = args.unrealcv_port + 2 * worker_id + {"ModularNeighborhood": 0, "DowntownWest": 1}[family]
+            open_simulator = _preloaded_demo3_simulator if args.preloaded else local_demo3_simulator
+            simulator = open_simulator(
                 family,
-                args.unrealcv_port + 2 * worker_id
+                port
             )
             fps = 5  # demo3 logical_control_dt_s = 0.2
         else:

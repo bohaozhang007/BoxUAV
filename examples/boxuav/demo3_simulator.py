@@ -1,13 +1,59 @@
-"""Demo3 rollouts on a paused UnrealCV map with its fixed fleet already loaded."""
+"""Demo3 rollouts on a local or preloaded UnrealCV map."""
 
+from contextlib import contextmanager
 from io import BytesIO
 import json
+import sys
 
 import numpy as np
 from openpi_client.boxuav_geometry import action_target_pose
 from PIL import Image
 
 from .gym3600_tasks import GymTask
+
+
+@contextmanager
+def local_demo3_simulator(
+    map_name: str,
+    port: int
+):
+    from acquisition.bootstrap import ROOT
+
+    # The standalone collector imports its sibling modules by name.
+    app = str(ROOT / "TJK_Standalone_Linux/app")
+    if app not in sys.path:
+        sys.path.insert(
+            0,
+            app
+        )
+    from fixed_fleet import FixedFleet
+    from modular_fleet import ModularFleet
+    from simulator import Simulator
+
+    fleet = {"DowntownWest": FixedFleet, "ModularNeighborhood": ModularFleet}[map_name]
+    print(
+        f"Loading {map_name} and its fixed fleet on UnrealCV port {port}",
+        flush=True
+    )
+    sim = Simulator(
+        port=port,
+        map_name=map_name,
+        fov=120.0,
+        require_new=True
+    )
+    try:
+        sim.fixed_fleet = fleet(sim)
+        sim.request("vset /action/game/pause")
+        # Spawning vehicles with cameras can change the independent camera ID.
+        sim.refresh_camera()
+        yield Demo3Simulator(
+            sim.api.client,
+            map_name,
+            camera_id=sim.camera,
+            warmup_frames=100 if map_name == "DowntownWest" else 0
+        )
+    finally:
+        sim.close()
 
 
 class Demo3Simulator:
@@ -17,11 +63,13 @@ class Demo3Simulator:
         self,
         client,
         map_name: str,
-        camera_id: int = 0
+        camera_id: int = 0,
+        warmup_frames: int = 0
     ):
         self.client = client
         self.map_name = map_name
         self.camera = f"/camera/{camera_id}"
+        self.warmup_frames = warmup_frames
 
     def _request(
         self,
@@ -69,6 +117,10 @@ class Demo3Simulator:
         self._request(f"vset {self.camera}/size {self.size[0]} {self.size[1]}")
         self._request(f"vset {self.camera}/fov {camera['horizontal_fov_deg']}")
         self._set_pose(task.start_pose)
+        # DowntownWest exposure settles over rendered frames on a cold camera.
+        for _ in range(self.warmup_frames):
+            self._request(f"vget {self.camera}/lit bmp")
+        self.warmup_frames = 0
         return self.observe()
 
     def _set_pose(
@@ -76,11 +128,14 @@ class Demo3Simulator:
         pose
     ):
         x, y, z, yaw = pose
-        self._request(f"vset {self.camera}/pose {x:.6f} {y:.6f} {z:.6f} {self.pitch:.6f} {yaw:.6f} 0")
+        # The TJK UnrealCV build only exposes separate location and rotation commands.
+        self._request(f"vset {self.camera}/location {x:.6f} {y:.6f} {z:.6f}")
+        self._request(f"vset {self.camera}/rotation {self.pitch:.6f} {yaw:.6f} 0")
 
     def _pose(self) -> np.ndarray:
         pose = np.asarray(
-            self._request(f"vget {self.camera}/pose").split(),
+            self._request(f"vget {self.camera}/location").split() +
+            self._request(f"vget {self.camera}/rotation").split(),
             dtype=np.float64
         )
         if pose.shape != (6,) or not np.isfinite(pose).all():
