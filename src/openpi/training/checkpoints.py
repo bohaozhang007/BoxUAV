@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures as futures
 import dataclasses
+import errno
 import json
 import logging
+import time
 from typing import Any, Protocol
 
 from etils import epath
@@ -95,7 +97,59 @@ def save_state(
         "train_state": train_state,
         "params": {"params": params},
     }
-    checkpoint_manager.save(step, items)
+    # Finish this save before the next training step donates the state buffers.
+    max_retries = 3
+    tmp_pattern = f"{step}.orbax-checkpoint-tmp-*"
+    for attempt in range(max_retries + 1):
+        existing_tmp = set(checkpoint_manager.directory.glob(tmp_pattern))
+        try:
+            if not checkpoint_manager.save(
+                step,
+                items
+            ):
+                raise RuntimeError(f"Orbax skipped checkpoint at step {step}")
+            checkpoint_manager.wait_until_finished()
+            return
+        except (OSError, ValueError) as exc:
+            # TensorStore wraps ENOSPC in ValueError for OCDBT writes.
+            error_number = getattr(
+                exc,
+                "errno",
+                None
+            )
+            if error_number != errno.ENOSPC and "ENOSPC" not in str(exc):
+                raise
+            # Reclaim only partial output created by this attempt.
+            for path in set(checkpoint_manager.directory.glob(tmp_pattern)) - existing_tmp:
+                path.rmtree()
+            if attempt == max_retries:
+                raise
+            checkpoint_manager.reload()
+            saved_steps = checkpoint_manager.all_steps()
+            if step in saved_steps:
+                raise
+            # A persistent storage fault must not wipe the entire checkpoint history.
+            older_steps = [saved for saved in saved_steps if saved < step]
+            delay = 30
+            if attempt == 0 and older_steps:
+                oldest = min(older_steps)
+                logging.warning(
+                    "Out of space saving step %d. Removing oldest checkpoint %d in %s.",
+                    step,
+                    oldest,
+                    checkpoint_manager.directory
+                )
+                checkpoint_manager.delete(oldest)
+                delay = 0
+            logging.warning(
+                "Retrying checkpoint %d after ENOSPC in %d seconds (%d/%d).",
+                step,
+                delay,
+                attempt + 1,
+                max_retries
+            )
+            if delay:
+                time.sleep(delay)
 
 
 def restore_state(
