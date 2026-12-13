@@ -119,18 +119,15 @@ def save_state(
             )
             if error_number != errno.ENOSPC and "ENOSPC" not in str(exc):
                 raise
-            # Reclaim only partial output created by this attempt.
-            for path in set(checkpoint_manager.directory.glob(tmp_pattern)) - existing_tmp:
-                path.rmtree()
             if attempt == max_retries:
                 raise
+            failed_tmp = set(checkpoint_manager.directory.glob(tmp_pattern)) - existing_tmp
             checkpoint_manager.reload()
             saved_steps = checkpoint_manager.all_steps()
             if step in saved_steps:
                 raise
             # A persistent storage fault must not wipe the entire checkpoint history.
             older_steps = [saved for saved in saved_steps if saved < step]
-            delay = 30
             if attempt == 0 and older_steps:
                 oldest = min(older_steps)
                 logging.warning(
@@ -139,17 +136,26 @@ def save_state(
                     oldest,
                     checkpoint_manager.directory
                 )
-                checkpoint_manager.delete(oldest)
-                delay = 0
+                # Orbax delete() prefers a leftover temporary directory with the same step.
+                (checkpoint_manager.directory / str(oldest)).rmtree()
+                checkpoint_manager.reload()
             logging.warning(
-                "Retrying checkpoint %d after ENOSPC in %d seconds (%d/%d).",
+                "Retrying checkpoint %d after ENOSPC in 30 seconds (%d/%d).",
                 step,
-                delay,
                 attempt + 1,
                 max_retries
             )
-            if delay:
-                time.sleep(delay)
+            # Other Orbax writers may still be finishing when one commit fails.
+            time.sleep(30)
+            for path in failed_tmp:
+                try:
+                    path.rmtree()
+                except OSError:
+                    logging.warning(
+                        "Could not remove incomplete checkpoint %s before retry.",
+                        path,
+                        exc_info=True
+                    )
 
 
 def restore_state(
