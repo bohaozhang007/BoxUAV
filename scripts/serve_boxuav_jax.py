@@ -4,11 +4,13 @@ GET /health reports model readiness. POST /reset starts an episode with an
 optional prompt that applies to every prediction until the next reset.
 POST /predict uses the evaluation protocol: base64 image, pixel xyxy box, and
 world pose [x_cm, y_cm, z_cm, yaw_deg]. Include depth_mm when requested by
-/reset. Returns body-frame actions in m/rad.
+/reset. Returns body-frame actions in m/rad. Set return_preview to true to
+include the transformed current RGB frame as preview_png_hex.
 One local client owns the episode; requests and inference execute serially.
 """
 
 import argparse
+import io
 import logging
 import time
 
@@ -17,6 +19,7 @@ from flask import jsonify
 from flask import request
 import numpy as np
 from openpi_client.boxuav_geometry import relative_state
+from PIL import Image
 from werkzeug.exceptions import HTTPException
 
 if __package__:
@@ -46,15 +49,22 @@ class PolicySession:
 
     def infer(
         self,
-        inputs: dict
-    ) -> np.ndarray:
+        inputs: dict,
+        return_preview: bool = False
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         try:
-            actions = np.asarray(self.policy.infer(inputs)["actions"])
+            options = {"return_input_images": True} if return_preview else {}
+            result = self.policy.infer(
+                inputs,
+                **options
+            )
+            actions = np.asarray(result["actions"])
+            preview = result["input_images"]["current_rgb"] if return_preview else None
             if actions.shape != (self.horizon, 4) or not np.isfinite(actions).all():
                 raise RuntimeError("Policy returned an invalid action chunk")
         except Exception as exc:
             raise RuntimeError("Policy inference failed") from exc
-        return actions
+        return actions, preview
 
     def warmup(self):
         started = time.perf_counter()
@@ -130,7 +140,10 @@ class PolicySession:
         if self.use_depth:
             inputs["reference_depth"] = first["depth"]
             inputs["current_depth"] = current["depth"]
-        actions = self.infer(inputs)
+        actions, preview = self.infer(
+            inputs,
+            return_preview=data.get("return_preview") is True
+        )
         self.reference = first
         self.round += 1
         elapsed = time.perf_counter() - started
@@ -142,7 +155,15 @@ class PolicySession:
             elapsed,
             chunk
         )
-        return {"status": "success", "action": chunk}
+        response = {"status": "success", "action": chunk}
+        if preview is not None:
+            buffer = io.BytesIO()
+            Image.fromarray(preview).save(
+                buffer,
+                format="PNG"
+            )
+            response["preview_png_hex"] = buffer.getvalue().hex()
+        return response
 
 
 def create_app(session: PolicySession) -> Flask:
