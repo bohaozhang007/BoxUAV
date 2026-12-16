@@ -5,7 +5,8 @@ optional prompt that applies to every prediction until the next reset.
 POST /predict uses the evaluation protocol: base64 image, pixel xyxy box, and
 world pose [x_cm, y_cm, z_cm, yaw_deg]. Include depth_mm when requested by
 /reset. Returns body-frame actions in m/rad. Set return_preview to true to
-include the transformed current RGB frame as preview_png_hex.
+include the transformed current RGB frame as preview_png_hex, with the
+current crop on the right when the model uses RGB crops.
 One local client owns the episode; requests and inference execute serially.
 """
 
@@ -59,7 +60,15 @@ class PolicySession:
                 **options
             )
             actions = np.asarray(result["actions"])
-            preview = result["input_images"]["current_rgb"] if return_preview else None
+            preview = None
+            if return_preview:
+                images = result["input_images"]
+                preview = images["current_rgb"]
+                if "current_crop" in images:
+                    preview = np.concatenate(
+                        (preview, images["current_crop"]),
+                        axis=1
+                    )
             if actions.shape != (self.horizon, 4) or not np.isfinite(actions).all():
                 raise RuntimeError("Policy returned an invalid action chunk")
         except Exception as exc:
