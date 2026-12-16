@@ -16,7 +16,9 @@ from pathlib import Path
 import subprocess
 from urllib.parse import urlsplit
 
+from openpi_client.boxuav_geometry import endpoint_thresholds
 from openpi_client.boxuav_http_client import DEFAULT_SERVER_URL
+from openpi_client.boxuav_http_client import model_metadata
 
 from .demo3_simulator import Demo3Simulator
 from .demo3_simulator import local_demo3_simulator
@@ -132,9 +134,11 @@ def main():
     parser.add_argument(
         "--max-steps",
         type=int,
-        default=100
+        help="Maximum actions per episode (default: 100 for demo2, 150 for demo3)"
     )
     args = parser.parse_args()
+    if args.max_steps is None:
+        args.max_steps = 150 if args.demo3 else 100
     if args.max_steps < 1 or (args.limit is not None and args.limit < 1):
         parser.error("--limit and --max-steps must be positive")
     if args.preloaded and not args.demo3:
@@ -146,12 +150,14 @@ def main():
         else:
             from acquisition.bootstrap import ROOT
 
-            default_split = ROOT / "outputs/complete/outdoor_combined6600_20261211/split_6600_600_20261211/val"
-        tasks = load_demo3_tasks(args.val_split or default_split)
+            default_split = ROOT / "outputs/complete/demo3_outdoor_20261215/val"
+        args.val_split = args.val_split or default_split
+        tasks = load_demo3_tasks(args.val_split)
     else:
         from acquisition.bootstrap import ROOT
 
-        configs, tasks = load_val_split(args.val_split or ROOT / "outputs/complete/demo2/gym_demo2_val600_20261208")
+        args.val_split = args.val_split or ROOT / "outputs/complete/demo2/gym_demo2_val600_20261208"
+        configs, tasks = load_val_split(args.val_split)
     tasks = tasks[:args.limit]
     if args.num_workers is None:
         args.num_workers = min(
@@ -253,6 +259,107 @@ def _preloaded_demo3_simulator(
         client.disconnect()
 
 
+def _scene_settings(
+    args,
+    worker_id,
+    configs,
+    tasks
+) -> dict:
+    """Keep every camera profile when a split contains different calibrations."""
+    scenes = {}
+    for task in tasks:
+        family = task.family
+        if family not in scenes:
+            if args.demo3:
+                port = args.unrealcv_port + {"ModularNeighborhood": 0, "DowntownWest": 1}[family]
+                fps = 5
+            else:
+                port = {"bolts": 10560, "balls": 10561}[family]
+                fps = configs[family]["runtime"]["video_fps"]
+            scenes[family] = {
+                "unrealcv_port": port + 2 * worker_id,
+                "video_fps": fps,
+                "episodes": 0,
+                "cameras": [],
+            }
+        scene = scenes[family]
+        scene["episodes"] += 1
+        if args.demo3:
+            camera = json.loads((task.episode_dir / "metadata.json").read_bytes())["camera"]
+        else:
+            camera = configs[family]["camera"]
+        if camera not in scene["cameras"]:
+            scene["cameras"].append(camera)
+    return scenes
+
+
+def _record_eval_config(
+    args,
+    worker_id,
+    output,
+    server_url,
+    scenes,
+    checkpoint
+):
+    """Snapshot the simulation and the independently selected model before starting the simulator."""
+    position, yaw = endpoint_thresholds(args.demo3)
+    url = urlsplit(server_url)
+    server = url._replace(
+        netloc=url.netloc.rpartition("@")[-1],
+        query="",
+        fragment=""
+    ).geturl()
+    settings = {
+        "worker_id": worker_id,
+        "num_workers": args.num_workers,
+        "server_url": server,
+        "checkpoint": checkpoint,
+        "simulation_demo": 3 if args.demo3 else 2,
+        "preloaded": args.preloaded,
+        "val_split": str(args.val_split.resolve()),
+        "limit": args.limit,
+        "scenes": scenes,
+        "box_provider": args.box_provider or "SAM2.1 Hiera Small",
+        "sam2_weights": str(args.sam2_weights.resolve()) if args.sam2_weights else None,
+        "depth_weights": str(args.depth_weights.resolve()) if args.depth_weights else None,
+        "max_steps": args.max_steps,
+        "position_threshold_m": position,
+        "yaw_threshold_deg": yaw,
+    }
+    path = output / "eval_config.json"
+    _write_json(
+        path,
+        settings
+    )
+    lines = [
+        f"========== BoxUAV Evaluation | Worker {worker_id} | {args.num_workers} total ==========",
+        f"Simulation    : Demo{settings['simulation_demo']} (preloaded={args.preloaded})",
+        f"Validation    : {settings['val_split']}",
+        f"Server        : {server}",
+        f"Checkpoint    : Demo{checkpoint['demo']} Setting{checkpoint.get('setting', '?')} "
+        f"({checkpoint.get('exp_name')}, step={checkpoint.get('checkpoint_step')})",
+        f"RGB crop      : {checkpoint.get('use_rgb_crop', False)} (scale={checkpoint.get('rgb_crop_scale')})",
+        f"Depth         : {checkpoint['use_depth']} (depth_only={checkpoint.get('depth_only')})",
+        f"Box provider  : {settings['box_provider']}",
+        f"Action horizon: {checkpoint['action_horizon']} | Max steps: {args.max_steps}",
+        f"Success       : position <= {position} m, yaw <= {yaw} deg",
+    ]
+    for family, scene in scenes.items():
+        lines.append(
+            f"Scene         : {family} | {scene['episodes']} episodes | UnrealCV port {scene['unrealcv_port']}"
+        )
+        for camera in scene["cameras"]:
+            detail = f"{camera['width']}x{camera['height']} | HFOV {camera['horizontal_fov_deg']} deg"
+            if "vertical_fov_deg" in camera:
+                detail += f" | VFOV {camera['vertical_fov_deg']} deg"
+            lines.append(f"Camera        : {detail} | pitch {camera['pitch_deg']} deg")
+    lines.append(f"Config saved  : {path}")
+    print(
+        "\n".join(lines),
+        flush=True
+    )
+
+
 def _evaluate(
     args,
     worker_id,
@@ -260,6 +367,30 @@ def _evaluate(
     tasks,
     video_worker
 ):
+    output = args.output.resolve()
+    server_url = args.server_url
+    if args.num_workers > 1:
+        output = output / f"worker_{worker_id}"
+        url = urlsplit(server_url)
+        host = url.netloc.rpartition(":")[0]
+        server_url = url._replace(netloc=f"{host}:{url.port + worker_id}").geturl()
+    label = f"Worker {worker_id}"
+    last_checkpoint = model_metadata(server_url)
+    scenes = _scene_settings(
+        args,
+        worker_id,
+        configs,
+        tasks
+    )
+    output.mkdir(parents=True)
+    _record_eval_config(
+        args,
+        worker_id,
+        output,
+        server_url,
+        scenes,
+        last_checkpoint
+    )
     if args.box_provider:
         get_box = import_module(args.box_provider).get_box
     else:
@@ -286,15 +417,6 @@ def _evaluate(
             depth = GymDepth(weights)
         return depth.predict_mm(rgb)
 
-    output = args.output.resolve()
-    server_url = args.server_url
-    if args.num_workers > 1:
-        output = output / f"worker_{worker_id}"
-        url = urlsplit(server_url)
-        host = url.netloc.rpartition(":")[0]
-        server_url = url._replace(netloc=f"{host}:{url.port + worker_id}").geturl()
-    label = f"Worker {worker_id}"
-    output.mkdir(parents=True)
     episodes = output / "episodes"
     episodes.mkdir()
     videos = output / "videos"
@@ -307,25 +429,24 @@ def _evaluate(
         tasks,
         key=attrgetter("family")
     ):
+        port = scenes[family]["unrealcv_port"]
+        fps = scenes[family]["video_fps"]
         if args.demo3:
-            port = args.unrealcv_port + 2 * worker_id + {"ModularNeighborhood": 0, "DowntownWest": 1}[family]
             open_simulator = _preloaded_demo3_simulator if args.preloaded else local_demo3_simulator
             simulator = open_simulator(
                 family,
                 port
             )
-            fps = 5  # demo3 logical_control_dt_s = 0.2
         else:
             from .gym3600_simulator import Gym3600Simulator
 
             config = configs[family]
             # UnrealCV caches the scene assets per port. Keep each family on its own eval port.
-            config["runtime"]["base_port"] = {"bolts": 10560, "balls": 10561}[family] + 2 * worker_id
+            config["runtime"]["base_port"] = port
             simulator = Gym3600Simulator(
                 config,
                 output / family
             )
-            fps = config["runtime"]["video_fps"]
         with simulator as sim:
             for task in group:
                 frame_dir = output / "frames" / task.episode_id
@@ -346,10 +467,12 @@ def _evaluate(
                 checkpoint = result["checkpoint"]
                 if checkpoint not in checkpoints:
                     checkpoints.append(checkpoint)
+                if checkpoint != last_checkpoint:
                     print(
-                        f"[{label}] {server_url} {checkpoint}",
+                        f"[{label}] Checkpoint changed at {task.episode_id}: {checkpoint}",
                         flush=True
                     )
+                    last_checkpoint = checkpoint
                 video_jobs.append(video_worker.submit(
                     _encode_video,
                     frame_dir,

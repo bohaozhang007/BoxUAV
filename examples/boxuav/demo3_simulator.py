@@ -38,7 +38,8 @@ def local_demo3_simulator(
     sim = Simulator(
         port=port,
         map_name=map_name,
-        fov=120.0,
+        width=1440,
+        fov=70.59,
         require_new=True
     )
     try:
@@ -114,6 +115,16 @@ class Demo3Simulator:
         camera = metadata["camera"]
         self.size = (camera["width"], camera["height"])
         self.pitch = camera["pitch_deg"]
+        self._vertical_transform = None
+        if "vertical_fov_deg" in camera:
+            # Match collect_decoupled.py: Unreal renders square pixels, while the
+            # recorded RGB and target boxes use the calibrated vertical focal length.
+            scale = camera["K"][1][1] / camera["K"][0][0]
+            center_y = (self.size[1] - 1) / 2
+            self._vertical_transform = np.array([
+                [1.0, 0.0, 0.0],
+                [0.0, scale, center_y * (1.0 - scale)],
+            ])
         self._request(f"vset {self.camera}/size {self.size[0]} {self.size[1]}")
         self._request(f"vset {self.camera}/fov {camera['horizontal_fov_deg']}")
         self._set_pose(task.start_pose)
@@ -152,6 +163,15 @@ class Demo3Simulator:
             if image.size != self.size:
                 raise RuntimeError(f"Expected RGB size {self.size}, got {image.size}")
             rgb = np.array(image.convert("RGB"))
+        if self._vertical_transform is not None:
+            import cv2  # noqa: PLC0415 - only calibrated demo3 captures require OpenCV
+
+            rgb = cv2.warpAffine(
+                rgb,
+                self._vertical_transform,
+                self.size,
+                flags=cv2.INTER_LINEAR
+            )
         after = self._pose()
         if not np.array_equal(
             before,

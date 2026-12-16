@@ -32,7 +32,9 @@ def policy_metadata(
             False
         )
     )
-    if not model.use_depth:
+    if model.use_rgb_crop:
+        setting = 6
+    elif not model.use_depth:
         setting = 1
     elif model.rgb_roi_grid_size:
         setting = 4 if model.depth_only else 5
@@ -52,5 +54,7 @@ def policy_metadata(
         "checkpoint_step": metadata.get("step"),
         "use_depth": model.use_depth,
         "depth_only": model.depth_only,
+        "use_rgb_crop": model.use_rgb_crop,
+        "rgb_crop_scale": model.rgb_crop_scale if model.use_rgb_crop else None,
         "action_horizon": model.action_horizon,
     }

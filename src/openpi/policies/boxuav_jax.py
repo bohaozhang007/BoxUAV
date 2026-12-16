@@ -94,7 +94,9 @@ def create_policy(
                 use_depth=config.use_depth,
                 depth_only=config.depth_only,
                 depth_min=data["depth_min"],
-                depth_max=data["depth_max"]
+                depth_max=data["depth_max"],
+                use_rgb_crop=config.use_rgb_crop,
+                rgb_crop_scale=config.rgb_crop_scale
             ),
             transforms.Normalize(
                 norm_stats,

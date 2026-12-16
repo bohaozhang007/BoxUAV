@@ -75,6 +75,11 @@ def action_target_pose(
     ])
 
 
+def endpoint_thresholds(demo3: bool) -> tuple[float, float]:
+    """Inclusive limits for position error (meters) and yaw error (degrees)."""
+    return (3.0 if demo3 else 0.5), 10.0
+
+
 def score_endpoint(
     final_pose,
     reference_endpoint,
@@ -92,9 +97,9 @@ def score_endpoint(
     )
     position_error_m = float(np.linalg.norm(final[:3] - reference[:3]) / 100.0)
     yaw_error_deg = float(abs(_wrap_degrees(final[3] - reference[3])))
-    position_threshold_m = 3.0 if demo3 else 0.5
+    position_threshold_m, yaw_threshold_deg = endpoint_thresholds(demo3)
     return {
         "position_error_m": position_error_m,
         "yaw_error_deg": yaw_error_deg,
-        "success": position_error_m <= position_threshold_m and yaw_error_deg <= 10.0,
+        "success": position_error_m <= position_threshold_m and yaw_error_deg <= yaw_threshold_deg,
     }
