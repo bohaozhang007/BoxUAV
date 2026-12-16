@@ -115,6 +115,7 @@ class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
+        self.image_keys = config.image_keys
         self.use_depth = config.use_depth
         self.depth_only = config.depth_only
         self.rgb_roi_grid_size = config.rgb_roi_grid_size
@@ -200,8 +201,8 @@ class Pi0(_model.BaseModel):
         tokens = []
         roi_tokens = []
         roi_masks = []
-        # embed images
-        for name in _model.IMAGE_KEYS:
+        # Setting 6 encodes both crops after the full frames with the same SigLIP weights.
+        for name in self.image_keys:
             image = obs.images[name]
             depth_image = obs.depth_images[name] if self.use_depth and obs.depth_images is not None else None
             if self.depth_only:
@@ -343,7 +344,12 @@ class Pi0(_model.BaseModel):
         return_metrics: bool = False,
     ) -> at.Float[at.Array, "*b ah"] | tuple[at.Float[at.Array, "*b ah"], dict[str, at.Array]]:
         preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
-        observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
+        observation = _model.preprocess_observation(
+            preprocess_rng,
+            observation,
+            train=train,
+            image_keys=self.image_keys
+        )
 
         batch_shape = actions.shape[:-2]
         noise = jax.random.normal(noise_rng, actions.shape)
@@ -386,7 +392,12 @@ class Pi0(_model.BaseModel):
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> _model.Actions:
-        observation = _model.preprocess_observation(None, observation, train=False)
+        observation = _model.preprocess_observation(
+            None,
+            observation,
+            train=False,
+            image_keys=self.image_keys
+        )
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
         dt = -1.0 / num_steps

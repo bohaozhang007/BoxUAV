@@ -262,6 +262,8 @@ class BoxUAVDataConfig(DataConfigFactory):
                         depth_only=model_config.depth_only,
                         depth_min=self.depth_min,
                         depth_max=self.depth_max,
+                        use_rgb_crop=model_config.use_rgb_crop,
+                        rgb_crop_scale=model_config.rgb_crop_scale,
                     )
                 ],
                 outputs=[boxuav_policy.BoxUAVOutputs()],
@@ -516,6 +518,8 @@ class TrainConfig:
     # Experiment name. Will be used to name the metadata and checkpoint directories.
     exp_name: str = tyro.MISSING
     # Select demo3 RGB-only training with a five-action chunk.
+    # Setting 6 also needs --model.no-use-depth --model.use-rgb-crop because
+    # Pi0Config validates the model before _resolve_demo3 applies its overrides.
     demo3: bool = False
 
     # Defines the model config. Some attributes (action_dim, action_horizon, and max_token_len) are shared by all models

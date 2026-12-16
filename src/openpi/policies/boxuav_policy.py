@@ -1,8 +1,11 @@
 import dataclasses
+import math
 
 import numpy as np
+from PIL import Image
 
 from openpi import transforms
+from openpi.models.model import IMAGE_RESOLUTION
 
 
 def _parse_image(image) -> np.ndarray:
@@ -30,6 +33,34 @@ def _parse_image(image) -> np.ndarray:
             ) * 255
         ).astype(np.uint8)
     return image
+
+
+def _crop_rgb(
+    image: np.ndarray,
+    box: np.ndarray,
+    scale: float
+) -> np.ndarray:
+    """Center a square on the original pixel xyxy box, padding outside the frame with black."""
+    height, width = image.shape[:2]
+    x1, y1, x2, y2 = box.tolist()
+    if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+        raise ValueError(f"Expected a nonempty xyxy box within the image, got {box}")
+    side = math.ceil(scale * max(
+        x2 - x1,
+        y2 - y1
+    ))
+    left = round((x1 + x2 - side) / 2)
+    top = round((y1 + y2 - side) / 2)
+    right, bottom = left + side, top + side
+    if 0 <= left < right <= width and 0 <= top < bottom <= height:
+        crop = Image.fromarray(image[top:bottom, left:right])
+    else:
+        # Pillow preserves the requested extent even when the crop crosses an edge.
+        crop = Image.fromarray(image).crop((left, top, right, bottom))
+    return np.asarray(crop.resize(
+        IMAGE_RESOLUTION,
+        resample=Image.Resampling.BILINEAR
+    ))
 
 
 def _draw_box(
@@ -85,6 +116,7 @@ class BoxUAVInputs(transforms.DataTransformFn):
     Inputs: reference_rgb/current_rgb, reference_box/target_box in pixel xyxy, and state
     [x, y, z, yaw] relative to the initial pose, in meters and radians.
     With depth enabled, reference_depth/current_depth contain aligned meters in HW or HW1 layout.
+    Setting 6 adds unmarked reference_crop/current_crop views before full-frame resizing.
     Both boxes are required at training and inference. Training also supplies actions [H, 4]:
     [dx_body, dy_body, dz_body, dyaw], in meters and radians.
     """
@@ -93,18 +125,34 @@ class BoxUAVInputs(transforms.DataTransformFn):
     depth_only: bool = False
     depth_min: float = 0.1
     depth_max: float = 30.0
+    use_rgb_crop: bool = False
+    rgb_crop_scale: float = 1.5
 
     def __post_init__(self):
         if self.depth_only and not self.use_depth:
             raise ValueError("depth_only requires use_depth=True.")
         if not 0 < self.depth_min < self.depth_max < np.inf:
             raise ValueError("Depth clipping requires 0 < depth_min < depth_max < infinity.")
+        if self.use_rgb_crop and self.use_depth:
+            raise ValueError("Setting 6 requires use_depth=False.")
+        if self.use_rgb_crop and not 1 <= self.rgb_crop_scale < np.inf:
+            raise ValueError("rgb_crop_scale must be finite and at least 1.")
 
     def __call__(
         self,
         data: dict
     ) -> dict:
         images = {key: _parse_image(data[key]) for key in ("reference_rgb", "current_rgb")}
+        if self.use_rgb_crop:
+            for image_key, box_key, crop_key in (
+                ("reference_rgb", "reference_box", "reference_crop"),
+                ("current_rgb", "target_box", "current_crop"),
+            ):
+                images[crop_key] = _crop_rgb(
+                    images[image_key],
+                    np.asarray(data[box_key]),
+                    self.rgb_crop_scale
+                )
         inputs = {
             "image": images,
             "image_mask": dict.fromkeys(

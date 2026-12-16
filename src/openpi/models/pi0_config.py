@@ -1,4 +1,5 @@
 import dataclasses
+import math
 from typing import TYPE_CHECKING
 
 import flax.nnx as nnx
@@ -42,6 +43,10 @@ class Pi0Config(_model.BaseModelConfig):
 
     pytorch_compile_mode: str | None = "max-autotune"
 
+    # Setting 6 adds two RGB views cropped from the original frames before resizing.
+    use_rgb_crop: bool = False
+    rgb_crop_scale: float = 1.5  # Square side as a multiple of the longer box edge.
+
     def __post_init__(self):
         if self.depth_only and not self.use_depth:
             raise ValueError("depth_only requires use_depth=True.")
@@ -49,6 +54,10 @@ class Pi0Config(_model.BaseModelConfig):
             raise ValueError("RGB ROI pooling currently supports only rgb_roi_grid_size=0 or 1.")
         if self.rgb_roi_grid_size > 0 and not self.use_depth:
             raise ValueError("Target-region tokens require use_depth=True for settings 4 and 5.")
+        if self.use_rgb_crop and self.use_depth:
+            raise ValueError("Setting 6 requires use_depth=False.")
+        if self.use_rgb_crop and not 1 <= self.rgb_crop_scale < math.inf:
+            raise ValueError("rgb_crop_scale must be finite and at least 1.")
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
@@ -68,6 +77,13 @@ class Pi0Config(_model.BaseModelConfig):
             return _model.ModelType.PI05
         return _model.ModelType.PI0
 
+    @property
+    def image_keys(self) -> tuple[str, ...]:
+        """Image order shared by the observation spec and the visual prefix."""
+        if self.use_rgb_crop:
+            return (*_model.IMAGE_KEYS, "reference_crop", "current_crop")
+        return _model.IMAGE_KEYS
+
     @override
     def create(self, rng: at.KeyArrayLike) -> "Pi0":
         from openpi.models.pi0 import Pi0
@@ -76,7 +92,7 @@ class Pi0Config(_model.BaseModelConfig):
 
     @override
     def inputs_spec(self, *, batch_size: int = 1) -> tuple[_model.Observation, _model.Actions]:
-        image_keys = ("reference_rgb", "current_rgb")
+        image_keys = self.image_keys
         image_spec = jax.ShapeDtypeStruct([batch_size, *_model.IMAGE_RESOLUTION, 3], jnp.float32)
         image_mask_spec = jax.ShapeDtypeStruct([batch_size], jnp.bool_)
         depth_spec = jax.ShapeDtypeStruct(
