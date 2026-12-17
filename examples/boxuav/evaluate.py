@@ -77,7 +77,7 @@ def main():
     parser.add_argument(
         "--preloaded",
         action="store_true",
-        help="With --demo3, connect to already paused maps with their fleets loaded"
+        help="Connect to paused Demo3 maps with fixed fleets. Omit for per-episode vehicle assets."
     )
     parser.add_argument(
         "--unrealcv-port",
@@ -150,7 +150,7 @@ def main():
         else:
             from acquisition.bootstrap import ROOT
 
-            default_split = ROOT / "outputs/complete/demo3_outdoor_20261215/val"
+            default_split = ROOT / "outputs/complete/demo3_fleet_full_20261216/val"
         args.val_split = args.val_split or default_split
         tasks = load_demo3_tasks(args.val_split)
     else:
@@ -285,7 +285,16 @@ def _scene_settings(
         scene = scenes[family]
         scene["episodes"] += 1
         if args.demo3:
-            camera = json.loads((task.episode_dir / "metadata.json").read_bytes())["camera"]
+            metadata = json.loads((task.episode_dir / "metadata.json").read_bytes())
+            camera = metadata["camera"]
+            version = metadata["fleet"]["version"] if "fleet" in metadata else None
+            if scene.setdefault(
+                "fleet_version",
+                version
+            ) != version:
+                raise ValueError(f"Mixed fleet versions in {family}")
+            if args.preloaded and version is not None:
+                raise ValueError(f"{version} requires managed asset loading. Run --demo3 without --preloaded.")
         else:
             camera = configs[family]["camera"]
         if camera not in scene["cameras"]:
@@ -348,6 +357,8 @@ def _record_eval_config(
         lines.append(
             f"Scene         : {family} | {scene['episodes']} episodes | UnrealCV port {scene['unrealcv_port']}"
         )
+        if scene.get("fleet_version"):
+            lines.append(f"Fleet         : {scene['fleet_version']}")
         for camera in scene["cameras"]:
             detail = f"{camera['width']}x{camera['height']} | HFOV {camera['horizontal_fov_deg']} deg"
             if "vertical_fov_deg" in camera:
@@ -431,11 +442,16 @@ def _evaluate(
     ):
         port = scenes[family]["unrealcv_port"]
         fps = scenes[family]["video_fps"]
-        if args.demo3:
-            open_simulator = _preloaded_demo3_simulator if args.preloaded else local_demo3_simulator
-            simulator = open_simulator(
+        if args.preloaded:
+            simulator = _preloaded_demo3_simulator(
                 family,
                 port
+            )
+        elif args.demo3:
+            simulator = local_demo3_simulator(
+                family,
+                port,
+                fleet_version=scenes[family]["fleet_version"]
             )
         else:
             from .gym3600_simulator import Gym3600Simulator
