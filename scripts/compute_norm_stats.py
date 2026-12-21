@@ -5,6 +5,9 @@ will compute the mean and standard deviation of the data in the dataset and save
 to the config assets directory.
 """
 
+import dataclasses
+from pathlib import Path
+
 import numpy as np
 import tqdm
 import tyro
@@ -138,14 +141,28 @@ def main(
     config_name: str,
     max_frames: int | None = None,
     *,
-    demo3: bool = False
+    demo3: bool = False,
+    use_rgb_crop: bool = False,
+    data_dir: Path | None = None
 ):
+    """For Demo3 Setting 6 use --demo3 --use-rgb-crop and optionally --data-dir PATH_TO_TRAIN."""
     if max_frames is not None and max_frames < 2:
         raise ValueError("max_frames must be at least 2.")
     config = _config.get_config(
         config_name,
-        demo3=demo3
+        demo3=demo3,
+        use_rgb_crop=use_rgb_crop
     )
+    if data_dir is not None:
+        if not demo3:
+            raise ValueError("--data-dir requires --demo3.")
+        config = dataclasses.replace(
+            config,
+            data=dataclasses.replace(
+                config.data,
+                data_dir=str(data_dir.expanduser().resolve())
+            )
+        )
     if isinstance(
         config.data,
         _config.BoxUAVDataConfig

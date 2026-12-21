@@ -1069,7 +1069,11 @@ if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
 
 
-def _resolve_demo3(config: TrainConfig) -> TrainConfig:
+def _resolve_demo3(
+    config: TrainConfig,
+    *,
+    use_rgb_crop: bool | None = None
+) -> TrainConfig:
     if not config.demo3:
         return config
     if config.name != "boxuav_pi05":
@@ -1082,23 +1086,33 @@ def _resolve_demo3(config: TrainConfig) -> TrainConfig:
         config.data,
         BoxUAVDataConfig
     )
+    # Setting 6 trains on the fleet split. Keep its stats separate even when
+    # initializing from a Setting 1 checkpoint. Experiment names are labels.
+    if use_rgb_crop is None:
+        use_rgb_crop = config.model.use_rgb_crop
+    asset_id = "demo3-train-v2" if use_rgb_crop else "demo3-train-v1"
+    data_dir = config.data.data_dir
+    if data_dir == BoxUAVDataConfig.data_dir:
+        dataset = "demo3_fleet_full_20261216" if use_rgb_crop else "demo3"
+        data_dir = str(pathlib.Path(__file__).resolve().parents[4] / "data" / dataset / "train")
     return dataclasses.replace(
         config,
         model=dataclasses.replace(
             config.model,
             use_depth=False,
+            use_rgb_crop=use_rgb_crop,
             depth_only=False,
             rgb_roi_grid_size=0,
             action_horizon=5,
         ),
         data=dataclasses.replace(
             config.data,
-            repo_id="demo3-train",
-            data_dir=str(pathlib.Path(__file__).resolve().parents[4] / "data" / "demo3" / "train"),
+            repo_id=asset_id,
+            data_dir=data_dir,
             demo3=True,
             assets=dataclasses.replace(
                 config.data.assets,
-                asset_id="demo3-train",
+                asset_id=asset_id,
             ),
         ),
     )
@@ -1111,7 +1125,8 @@ def cli() -> TrainConfig:
 def get_config(
     config_name: str,
     *,
-    demo3: bool = False
+    demo3: bool = False,
+    use_rgb_crop: bool = False
 ) -> TrainConfig:
     """Get a config by name."""
     if config_name not in _CONFIGS_DICT:
@@ -1121,8 +1136,13 @@ def get_config(
 
     config = _CONFIGS_DICT[config_name]
     if demo3:
-        return _resolve_demo3(dataclasses.replace(
-            config,
-            demo3=True
-        ))
+        return _resolve_demo3(
+            dataclasses.replace(
+                config,
+                demo3=True
+            ),
+            use_rgb_crop=use_rgb_crop
+        )
+    if use_rgb_crop:
+        raise ValueError("The RGB crop preset requires demo3=True.")
     return config

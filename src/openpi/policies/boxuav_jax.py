@@ -78,8 +78,16 @@ def create_policy(
     if not config.pi05:
         raise ValueError("Expected a pi05 checkpoint.")
     data = saved["data"]
+    # Older Setting 6 checkpoints used Setting 1 stats. Always honor the
+    # training asset recorded in this checkpoint for both directions.
     asset_id = data["assets"]["asset_id"] or data["repo_id"]
     norm_stats = normalize.load(checkpoint_dir / "assets" / asset_id)
+    info = policy_metadata(
+        checkpoint_dir,
+        metadata,
+        config
+    )
+    info["norm_stats_asset_id"] = asset_id
     tokenizer = PaligemmaTokenizer(
         config.max_token_len,
         tokenizer_path=str(tokenizer_path) if tokenizer_path is not None else None,
@@ -120,9 +128,5 @@ def create_policy(
             ),
             BoxUAVOutputs(),
         ],
-        metadata=policy_metadata(
-            checkpoint_dir,
-            metadata,
-            config
-        ),
+        metadata=info,
     )
