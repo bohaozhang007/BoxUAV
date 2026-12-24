@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from io import BytesIO
 import json
 import os
+from pathlib import Path
 import sys
 
 import numpy as np
@@ -40,6 +41,21 @@ def local_demo3_simulator(
     *,
     fleet_version: str | None = "pointfleet-v1"
 ):
+    if map_name == "DJI_Park":
+        if fleet_version != "DJI_Park":
+            raise ValueError(f"Unsupported park fleet version: {fleet_version}")
+        park = str(Path(__file__).resolve().parents[3] / "DJI-Park/demo3")
+        if park not in sys.path:
+            sys.path.insert(
+                0,
+                park
+            )
+        from park_fleet import park_simulator  # noqa: PLC0415 - local DJI-Park installation
+
+        with park_simulator(port) as camera:
+            yield camera
+        return
+
     from acquisition.bootstrap import ROOT  # noqa: PLC0415 - local TJK installation only
 
     # The standalone collector imports its sibling modules by name.

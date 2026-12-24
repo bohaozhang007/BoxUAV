@@ -159,6 +159,10 @@ def main():
         args.val_split = args.val_split or ROOT / "outputs/complete/demo2/gym_demo2_val600_20261208"
         configs, tasks = load_val_split(args.val_split)
     tasks = tasks[:args.limit]
+    if args.demo3 and any(task.family == "DJI_Park" for task in tasks):
+        if args.preloaded or args.num_workers not in (None, 1):
+            parser.error("DJI_Park requires one managed worker without --preloaded")
+        args.num_workers = 1
     if args.num_workers is None:
         args.num_workers = min(
             2 if args.demo3 else 4,
@@ -271,7 +275,7 @@ def _scene_settings(
         family = task.family
         if family not in scenes:
             if args.demo3:
-                port = args.unrealcv_port + {"ModularNeighborhood": 0, "DowntownWest": 1}[family]
+                port = args.unrealcv_port + {"ModularNeighborhood": 0, "DowntownWest": 1, "DJI_Park": 0}[family]
                 fps = 5
             else:
                 port = {"bolts": 10560, "balls": 10561}[family]
