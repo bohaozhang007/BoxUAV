@@ -46,6 +46,14 @@ def _write_json(
     temporary.replace(path)
 
 
+def _video_filename(task):
+    if task.family == "DJI_Park":
+        meters = task.requested_descent_m
+        mode = "descend" if meters > 0 else "maintain"
+        return f"{task.episode_id}_{mode}_{meters}.mp4"
+    return f"{task.episode_id}.mp4"
+
+
 def _encode_video(
     frame_dir: Path,
     video: Path,
@@ -496,7 +504,7 @@ def _evaluate(
                 video_jobs.append(video_worker.submit(
                     _encode_video,
                     frame_dir,
-                    videos / f"{task.episode_id}.mp4",
+                    videos / _video_filename(task),
                     fps
                 ))
                 successes += int(result["success"])

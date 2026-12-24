@@ -20,6 +20,7 @@ class GymTask:
     # Pixel xyxy, with exclusive right and bottom edges.
     first_box: tuple[int, int, int, int]
     prompt: str | None = None
+    requested_descent_m: int = 0
 
 
 def _pose(frame: dict) -> tuple[float, float, float, float]:
@@ -110,10 +111,11 @@ def load_demo3_tasks(root: Path) -> list[GymTask]:
             raise ValueError(f"Episode does not match its manifest entry: {episode}")
 
         descent = entry["start_height_m"] - entry["end_height_m"]
+        requested_descent_m = round(descent)
         if abs(descent) < 0.5:
             prompt = "Approach the vehicle in the bounding box while maintaining altitude."
         else:
-            prompt = f"Approach the vehicle in the bounding box while descending by {round(descent)} meters."
+            prompt = f"Approach the vehicle in the bounding box while descending by {requested_descent_m} meters."
         task = GymTask(
             episode_id=entry["episode_id"],
             episode_dir=episode,
@@ -123,7 +125,8 @@ def load_demo3_tasks(root: Path) -> list[GymTask]:
             start_pose=_demo3_pose(frames[0]),
             reference_endpoint=_demo3_pose(frames[-1]),
             first_box=tuple(frames[0]["vehicle_bbox_xyxy_px"]),
-            prompt=prompt
+            prompt=prompt,
+            requested_descent_m=requested_descent_m
         )
         tasks.append(task)
     return tasks
