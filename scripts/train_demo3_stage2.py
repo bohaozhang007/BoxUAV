@@ -33,8 +33,10 @@ class Args:
     train_dir: Path = ROOT.parent / "data/demo3_300/train"
     # New run under checkpoints/boxuav_pi05. Existing runs are protected.
     exp_name: str = "demo3_setting6_park"
-    # Save and retain one checkpoint per epoch.
+    # Number of fine-tuning epochs.
     num_epochs: int = 12
+    # Save only at the end of training instead of after every epoch.
+    save_final_only: bool = False
     # Data loader worker processes.
     num_workers: int = 8
     # Devices per FSDP group. Use 1 for data parallelism without parameter sharding.
@@ -70,7 +72,7 @@ def stage2_config(args: Args) -> config.TrainConfig:
         num_epochs=args.num_epochs,
         num_workers=args.num_workers,
         fsdp_devices=args.fsdp_devices,
-        save_every_epochs=1,
+        save_every_epochs=args.num_epochs if args.save_final_only else 1,
         resume=False,
         overwrite=False,
     )
@@ -151,7 +153,7 @@ def check_initialization(cfg: config.TrainConfig) -> None:
             batch,
         )
     print(
-        f"Stage 2 check passed. Initial step {int(state.step)}, {cfg.save_interval} steps per epoch, "
+        f"Stage 2 check passed. Initial step {int(state.step)}, {loader.num_batches_per_epoch} steps per epoch, "
         f"{cfg.num_train_steps} steps total, {cfg.lr_schedule.warmup_steps} warmup steps."
     )
 
