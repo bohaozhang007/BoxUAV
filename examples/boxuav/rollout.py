@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from openpi_client.boxuav_geometry import plan_chunk
 from openpi_client.boxuav_geometry import score_endpoint
 from openpi_client.boxuav_http_client import DEFAULT_SERVER_URL
 from openpi_client.boxuav_http_client import model_metadata
@@ -125,12 +126,8 @@ def run_episode(
             depth_mm=predict_depth_mm(rgb) if use_depth else None,
             server_url=server_url
         )
-        stop_after_chunk = (
-            len(actions) >= 5 and
-            np.all(np.abs(actions[-3:, :3]) < 0.03) and
-            np.all(np.abs(actions[-3:, 3]) < np.deg2rad(1.0))
-        )
-        for action in actions[:2]:
+        to_execute, stop_after_chunk = plan_chunk(actions)
+        for action in to_execute:
             try:
                 pose = sim.step(action)
             except ValueError as exc:

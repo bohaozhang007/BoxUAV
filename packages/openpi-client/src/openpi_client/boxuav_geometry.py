@@ -75,6 +75,20 @@ def action_target_pose(
     ])
 
 
+def plan_chunk(actions: np.ndarray) -> tuple[np.ndarray, bool]:
+    """Execute the first two actions, then stop if any action in the chunk is small."""
+    actions = np.asarray(actions)
+    if (
+        actions.ndim != 2 or
+        actions.shape[1] != 4 or
+        len(actions) < 2 or
+        not np.isfinite(actions).all()
+    ):
+        raise ValueError("Expected a finite [H, 4] chunk with at least two actions")
+    small = (np.abs(actions[:, :3]) < 0.03).all(axis=1) & (np.abs(actions[:, 3]) < np.deg2rad(1.0))
+    return actions[:2], bool(small.any())
+
+
 def endpoint_thresholds(demo3: bool) -> tuple[float, float]:
     """Inclusive limits for position error (meters) and yaw error (degrees)."""
     return (3.0 if demo3 else 0.5), 10.0

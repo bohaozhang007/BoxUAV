@@ -46,12 +46,21 @@ def _write_json(
     temporary.replace(path)
 
 
-def _video_filename(task):
-    if task.family == "DJI_Park":
-        meters = task.requested_descent_m
-        mode = "descend" if meters > 0 else "maintain"
-        return f"{task.episode_id}_{mode}_{meters}.mp4"
-    return f"{task.episode_id}.mp4"
+def result_stem(
+    task,
+    result: dict
+):
+    """Use the same basename for the video, trajectory and frame directory."""
+    if task.family != "DJI_Park":
+        return task.episode_id
+    number = task.episode_id.removeprefix("DJI_Park_val_").partition("_")[0]
+    if not number.isdecimal() or not task.episode_id.startswith("DJI_Park_val_"):
+        number = task.episode_id
+    mode = "descend" if task.requested_descent_m > 0 else "maintain"
+    return (
+        f"{int(result['success'])}_{mode}_{result['position_error_m']:.2f}m_"
+        f"{result['yaw_error_deg']:.2f}deg_{number}"
+    )
 
 
 def _encode_video(
@@ -344,6 +353,7 @@ def _record_eval_config(
         "sam2_weights": str(args.sam2_weights.resolve()) if args.sam2_weights else None,
         "depth_weights": str(args.depth_weights.resolve()) if args.depth_weights else None,
         "max_steps": args.max_steps,
+        "stop_policy": "any",
         "position_threshold_m": position,
         "yaw_threshold_deg": yaw,
     }
@@ -488,8 +498,14 @@ def _evaluate(
                     server_url=server_url,
                     max_steps=args.max_steps
                 )
+                stem = result_stem(
+                    task,
+                    result
+                )
+                if stem != task.episode_id:
+                    frame_dir = frame_dir.rename(frame_dir.with_name(stem))
                 _write_json(
-                    episodes / f"{task.episode_id}.json",
+                    episodes / f"{stem}.json",
                     result
                 )
                 checkpoint = result["checkpoint"]
@@ -504,7 +520,7 @@ def _evaluate(
                 video_jobs.append(video_worker.submit(
                     _encode_video,
                     frame_dir,
-                    videos / _video_filename(task),
+                    videos / f"{stem}.mp4",
                     fps
                 ))
                 successes += int(result["success"])
