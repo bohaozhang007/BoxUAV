@@ -1,13 +1,17 @@
 """Checkpoint-driven BoxUAV inference without training or PyTorch dependencies."""
 
 import json
+import logging
 import math
 import os
 from pathlib import Path
+import tempfile
 
+from flax import nnx
 from flax import traverse_util
 import jax
 import jax.numpy as jnp
+import numpy as np
 import orbax.checkpoint as ocp
 
 from openpi import transforms
@@ -21,6 +25,59 @@ from openpi.policies.policy import Policy
 from openpi.shared import normalize
 from openpi.shared.boxuav_checkpoint import policy_metadata
 from openpi.shared.jetson import has_jetson_gpu
+
+
+_TIME_NORMS = ("pre_attention_norm_1", "pre_ffw_norm_1", "final_norm_1")
+
+
+def _onboard_time_tables(
+    model,
+    path: Path,
+    cached: bool
+):
+    llm = model.PaliGemma.llm
+    norms = {name: llm.layers[name] for name in _TIME_NORMS[:-1]}
+    norms["final_norm_1"] = llm.final_norm_1
+    # Store raw BF16 bits because NumPy's .npy format loses the bfloat16 dtype.
+    if cached:
+        with np.load(
+            path,
+            allow_pickle=False
+        ) as tables:
+            steps = tables["final_norm_1"].shape[0]
+            for name, norm in norms.items():
+                bits = tables[name]
+                shape = norm["Dense_0"]["bias"].value.shape
+                if bits.dtype != np.uint16 or bits.shape != (*shape[:-1], steps, shape[-1]):
+                    raise ValueError(f"Invalid {name} in {path}")
+                del norm["Dense_0"]
+                norm["time_table"] = nnx.Param(jax.device_put(bits.view(jnp.bfloat16)))
+        del model.time_mlp_in, model.time_mlp_out
+        model._time_table_steps = steps
+        logging.info(
+            "event=loaded_time_conditions path=%s",
+            path
+        )
+        return
+
+    model.precompute_time_conditions()
+    # CPU projections can round differently. Only persist tables built on the target GPU.
+    if jax.default_backend() != "gpu":
+        return
+    try:
+        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+            output = Path(staging) / path.name
+            np.savez(
+                output,
+                **{name: np.asarray(norm["time_table"].value).view(np.uint16) for name, norm in norms.items()}
+            )
+            output.replace(path)
+    except OSError as error:
+        logging.warning(
+            "Could not cache time conditions at %s: %s",
+            path,
+            error
+        )
 
 
 def _w8a16_keys(
@@ -53,7 +110,8 @@ def _restore_params(
     params_path: Path,
     vocabulary=None,
     *,
-    mlp_w8a16: bool = False
+    mlp_w8a16: bool = False,
+    cached_time: bool = False
 ):
     """Restore individual tensors without simultaneous host copies of the tree."""
     sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
@@ -74,6 +132,15 @@ def _restore_params(
                 key,
                 sharding
             )
+        if cached_time:
+            # Keep only the shapes for config.load. Orbax never reads these weights.
+            for key in tuple(metadata):
+                if key[0] in ("time_mlp_in", "time_mlp_out") or any(name in key for name in _TIME_NORMS):
+                    output_key = key[:-1] if key[-1] == "value" else key
+                    restored[output_key] = jax.ShapeDtypeStruct(
+                        metadata.pop(key).shape,
+                        jnp.bfloat16
+                    )
         entries = sorted(
             metadata.items(),
             key=lambda entry: math.prod(entry[1].shape),
@@ -144,12 +211,13 @@ def create_policy(
     vocabulary = None
     default_prompt = None
     # The CLI also defaults to the DJI tokenizer on desktop machines.
-    if (
+    dji_onboard = (
         (machine or os.environ.get("OPENPI_MACHINE")) == "dji" and
         has_jetson_gpu() and
         info["demo"] == 3 and
         info["setting"] == 6
-    ):
+    )
+    if dji_onboard:
         from openpi.policies import boxuav_dji
 
         vocabulary = boxuav_dji.OnboardVocabulary(tokenizer)
@@ -161,12 +229,28 @@ def create_policy(
         # Both server warmup and the local inference probe omit the prompt.
         # Supply the onboard default before BoxUAVInputs applies its fallback.
         default_prompt = boxuav_dji.MAINTAIN_ALTITUDE
+    time_path = checkpoint_dir / "assets" / "time_conditions.npz"
+    cached_time = (
+        dji_onboard and
+        jax.default_backend() == "gpu" and
+        time_path.is_file() and
+        time_path.stat().st_mtime_ns >= (checkpoint_dir / "params" / "manifest.ocdbt").stat().st_mtime_ns
+    )
     params = _restore_params(
         checkpoint_dir / "params",
         vocabulary,
-        mlp_w8a16=gemma.get_config(config.paligemma_variant).mlp_w8a16
+        mlp_w8a16=gemma.get_config(config.paligemma_variant).mlp_w8a16,
+        cached_time=cached_time
     )
     model = config.load(params)
+    if dji_onboard:
+        # Release the restore tree so replaced weights can be freed before Policy captures the model.
+        del params
+        _onboard_time_tables(
+            model,
+            time_path,
+            cached_time
+        )
     return Policy(
         model,
         transforms=[

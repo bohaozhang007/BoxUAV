@@ -120,10 +120,18 @@ def get_config(variant: Variant) -> Config:
     raise ValueError(f"Unknown variant: {variant}")
 
 
+# Continuous time embeddings or one precomputed denoising step index per batch item.
+AdaRMSCondition: TypeAlias = at.Float[at.Array, "b _d"] | at.Int[at.Array, "b"]
+
+
 @at.typecheck
 class RMSNorm(nn.Module):
     @nn.compact
-    def __call__(self, x, cond):
+    def __call__(
+        self,
+        x,
+        cond: AdaRMSCondition | None
+    ):
         dtype = x.dtype  # original dtype, could be half-precision
         var = jnp.mean(jnp.square(x.astype(jnp.float32)), axis=-1, keepdims=True)  # compute variance in float32
         normed_inputs = jnp.asarray(x * jnp.reciprocal(jnp.sqrt(var + 1e-06)))  # compute normalization in float32
@@ -135,8 +143,21 @@ class RMSNorm(nn.Module):
             )  # scale by learned parameter in float32 (matches Flax implementation)
             return normed_inputs.astype(dtype), None  # return in original dtype
 
-        # adaptive RMSNorm
-        modulation = nn.Dense(x.shape[-1] * 3, kernel_init=nn.initializers.zeros, dtype=dtype)(cond)
+        if cond.ndim == 1:
+            # nn.scan has already selected this layer's [steps, 3 * width] table.
+            table = self.get_variable(
+                "params",
+                "time_table"
+            )
+            if table is None:
+                raise ValueError("AdaRMSNorm step indices require a precomputed time_table")
+            modulation = table[cond]
+        else:
+            modulation = nn.Dense(
+                x.shape[-1] * 3,
+                kernel_init=nn.initializers.zeros,
+                dtype=dtype
+            )(cond)
         scale, shift, gate = jnp.split(modulation[:, None, :], 3, axis=-1)
         normed_inputs = normed_inputs * (1 + scale) + shift  # scale and shift in float32
         return normed_inputs.astype(dtype), gate
@@ -405,7 +426,7 @@ class Module(nn.Module):
         embedded: Sequence[at.Float[at.Array, "b _t _d"] | None],
         positions: at.Int[at.Array, "b t"],
         mask: at.Bool[at.Array, "b t s"],
-        adarms_cond: Sequence[at.Float[at.Array, "b _d"] | None] | None = None,
+        adarms_cond: Sequence[AdaRMSCondition | None] | None = None,
         *,
         kv_cache: KVCache | None = None,
         deterministic: bool = True,

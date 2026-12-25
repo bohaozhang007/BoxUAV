@@ -1,6 +1,7 @@
 import logging
 
 import einops
+import flax.linen as nn
 import flax.nnx as nnx
 import flax.nnx.bridge as nnx_bridge
 import jax
@@ -14,6 +15,8 @@ import openpi.models.siglip as _siglip
 from openpi.shared import array_typing as at
 
 logger = logging.getLogger("openpi")
+
+_DEFAULT_NUM_STEPS = 10
 
 
 def make_attn_mask(input_mask, mask_ar):
@@ -46,7 +49,10 @@ def make_attn_mask(input_mask, mask_ar):
 
 @at.typecheck
 def posemb_sincos(
-    pos: at.Real[at.Array, " b"], embedding_dim: int, min_period: float, max_period: float
+    pos: at.Real[at.Array, " b"],
+    embedding_dim: int,
+    min_period: float = 4e-3,
+    max_period: float = 4.0
 ) -> at.Float[at.Array, "b {embedding_dim}"]:
     """Computes sine-cosine positional embedding vectors for scalar positions."""
     if embedding_dim % 2 != 0:
@@ -61,6 +67,18 @@ def posemb_sincos(
         precision=jax.lax.Precision.HIGHEST,
     )
     return jnp.concatenate([jnp.sin(sinusoid_input), jnp.cos(sinusoid_input)], axis=-1)
+
+
+def _time_condition(
+    timestep: jax.Array,
+    mlp_in: nnx.Linear,
+    mlp_out: nnx.Linear
+) -> jax.Array:
+    embedding = posemb_sincos(
+        timestep,
+        mlp_in.in_features
+    )
+    return nnx.swish(mlp_out(nnx.swish(mlp_in(embedding))))
 
 
 def pool_box_feature(
@@ -121,6 +139,7 @@ class Pi0(_model.BaseModel):
     ):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
+        self._time_table_steps: int | None = None
         self.image_keys = config.image_keys
         self.use_depth = config.use_depth
         self.depth_only = config.depth_only
@@ -193,6 +212,106 @@ class Pi0(_model.BaseModel):
 
         # This attribute gets automatically set by model.train() and model.eval().
         self.deterministic = True
+
+    def precompute_time_conditions(
+        self,
+        num_steps: int = _DEFAULT_NUM_STEPS
+    ) -> None:
+        """Convert a loaded pi0.5 model to fixed-step inference before Policy captures its state."""
+        if not self.pi05 or num_steps <= 0:
+            raise ValueError("Time tables require pi0.5 and a positive step count")
+        if self._time_table_steps is not None:
+            if self._time_table_steps != num_steps:
+                raise ValueError("Reload the checkpoint to change the precomputed step count")
+            return
+
+        llm = self.PaliGemma.llm
+        norms = (
+            llm.layers["pre_attention_norm_1"],
+            llm.layers["pre_ffw_norm_1"],
+            llm.final_norm_1,
+        )
+        dtype = llm.module.embed_dtype
+        graph, state = nnx.split((self.time_mlp_in, self.time_mlp_out))
+        projections = tuple({k: v.value for k, v in norm["Dense_0"].items()} for norm in norms)
+
+        @jax.jit
+        def build(
+            state,
+            projections
+        ):
+            mlp_in, mlp_out = nnx.merge(
+                graph,
+                state
+            )
+            attention, ffw, final = projections
+            dense = nn.Dense(
+                3 * mlp_out.out_features,
+                dtype=dtype
+            )
+
+            def step(
+                time,
+                _
+            ):
+                condition = _time_condition(
+                    time[None],
+                    mlp_in,
+                    mlp_out
+                )
+
+                def project(params):
+                    return dense.apply(
+                        {"params": params},
+                        condition
+                    )[0]
+
+                # Match the sampler's FP32 recurrence and single-example Dense operations.
+                return time + (-1.0 / num_steps), (
+                    jax.lax.map(
+                        project,
+                        attention
+                    ),
+                    jax.lax.map(
+                        project,
+                        ffw
+                    ),
+                    project(final),
+                )
+
+            _, (attn_table, ffw_table, final_table) = jax.lax.scan(
+                step,
+                1.0,
+                None,
+                length=num_steps
+            )
+            # Gemma scans the layer axis first. The final norm has no layer axis.
+            return attn_table.swapaxes(
+                0,
+                1
+            ), ffw_table.swapaxes(
+                0,
+                1
+            ), final_table
+
+        tables = jax.block_until_ready(build(
+            state,
+            projections
+        ))
+        for norm, table in zip(
+            norms,
+            tables,
+            strict=True
+        ):
+            del norm["Dense_0"]
+            norm["time_table"] = nnx.Param(table)
+        del self.time_mlp_in, self.time_mlp_out
+        self._time_table_steps = num_steps
+        logger.info(
+            "event=precomputed_time_conditions steps=%d bytes=%d",
+            num_steps,
+            sum(table.nbytes for table in tables)
+        )
 
     @at.typecheck
     def embed_prefix(
@@ -293,12 +412,15 @@ class Pi0(_model.BaseModel):
 
     @at.typecheck
     def embed_suffix(
-        self, obs: _model.Observation, noisy_actions: _model.Actions, timestep: at.Float[at.Array, " b"]
+        self,
+        obs: _model.Observation,
+        noisy_actions: _model.Actions,
+        timestep: at.Real[at.Array, " b"]
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
         at.Bool[at.Array, "b s"],
         at.Bool[at.Array, " s"],
-        at.Float[at.Array, "b emb"] | None,
+        _gemma.AdaRMSCondition | None,
     ]:
         input_mask = []
         ar_mask = []
@@ -312,18 +434,27 @@ class Pi0(_model.BaseModel):
             ar_mask += [True]
 
         action_tokens = self.action_in_proj(noisy_actions)
-        # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
-        time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
         if self.pi05:
-            # time MLP (for adaRMS)
-            time_emb = self.time_mlp_in(time_emb)
-            time_emb = nnx.swish(time_emb)
-            time_emb = self.time_mlp_out(time_emb)
-            time_emb = nnx.swish(time_emb)
             action_expert_tokens = action_tokens
-            adarms_cond = time_emb
+            if self._time_table_steps is None:
+                adarms_cond = _time_condition(
+                    timestep,
+                    self.time_mlp_in,
+                    self.time_mlp_out
+                )
+            else:
+                if not jnp.issubdtype(
+                    timestep.dtype,
+                    jnp.integer
+                ):
+                    raise ValueError("Precomputed time conditions only support integer inference steps")
+                adarms_cond = timestep
         else:
             # mix timestep + action information using an MLP (no adaRMS)
+            time_emb = posemb_sincos(
+                timestep,
+                self.action_in_proj.out_features
+            )
             time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
             action_time_tokens = jnp.concatenate([action_tokens, time_tokens], axis=-1)
             action_time_tokens = self.action_time_mlp_in(action_time_tokens)
@@ -396,9 +527,15 @@ class Pi0(_model.BaseModel):
         rng: at.KeyArrayLike,
         observation: _model.Observation,
         *,
-        num_steps: int | at.Int[at.Array, ""] = 10,
+        num_steps: int | at.Int[at.Array, ""] = _DEFAULT_NUM_STEPS,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> _model.Actions:
+        if self._time_table_steps is not None:
+            if not isinstance(
+                num_steps,
+                int
+            ) or num_steps != self._time_table_steps:
+                raise ValueError(f"Precomputed time conditions require a static num_steps={self._time_table_steps}")
         observation = _model.preprocess_observation(
             None,
             observation,
@@ -418,10 +555,17 @@ class Pi0(_model.BaseModel):
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
 
-        def step(carry):
-            x_t, time = carry
+        def denoise(
+            time,
+            x_t
+        ):
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
+                observation,
+                x_t,
+                jnp.broadcast_to(
+                    time,
+                    batch_size
+                )
             )
             # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
             # other
@@ -450,7 +594,23 @@ class Pi0(_model.BaseModel):
             assert prefix_out is None
             v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
-            return x_t + dt * v_t, time + dt
+            return x_t + dt * v_t
+
+        if self._time_table_steps is not None:
+            # Address the exact row by integer step, independent of floating-point drift.
+            return jax.lax.fori_loop(
+                0,
+                num_steps,
+                denoise,
+                noise
+            )
+
+        def step(carry):
+            x_t, time = carry
+            return denoise(
+                time,
+                x_t
+            ), time + dt
 
         def cond(carry):
             x_t, time = carry
