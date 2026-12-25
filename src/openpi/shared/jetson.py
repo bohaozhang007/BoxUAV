@@ -3,11 +3,15 @@
 from pathlib import Path
 
 
+def has_jetson_gpu() -> bool:
+    return Path("/dev/nvhost-gpu").exists()
+
+
 def enable_gpu_discovery():
     # JAX 0.5.3 checks desktop/WSL device nodes before initializing CUDA.
     # JetPack 5 exposes the GPU under /dev/nvhost-gpu instead. Extend only
     # that presence check; actual CUDA initialization and version checks remain.
-    if not Path("/dev/nvhost-gpu").exists():
+    if not has_jetson_gpu():
         return
     import jax
     from jax._src import hardware_utils

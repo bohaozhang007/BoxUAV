@@ -355,13 +355,14 @@ class Module(nn.Module):
     dropout: float = 0.0
     dropout_bdims: tuple[int, ...] = ()  # Every float is dropped independently.
     adarms: bool = False
+    vocab_size: int = PALIGEMMA_VOCAB_SIZE
 
     def setup(self):
         # all experts must have the same depth
         assert all(config.depth == self.configs[0].depth for config in self.configs)
 
         self.embedder = Embedder(
-            vocab_size=PALIGEMMA_VOCAB_SIZE,
+            vocab_size=self.vocab_size,
             embed_dim=self.configs[0].width,  # embedder for first expert only
             name="embedder",
         )

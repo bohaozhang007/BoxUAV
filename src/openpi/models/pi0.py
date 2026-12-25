@@ -112,7 +112,13 @@ def pool_box_feature(
 
 
 class Pi0(_model.BaseModel):
-    def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
+    def __init__(
+        self,
+        config: pi0_config.Pi0Config,
+        rngs: nnx.Rngs,
+        *,
+        vocab_size: int = _gemma.PALIGEMMA_VOCAB_SIZE
+    ):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
         self.image_keys = config.image_keys
@@ -129,6 +135,7 @@ class Pi0(_model.BaseModel):
                 configs=[paligemma_config, action_expert_config],
                 embed_dtype=config.dtype,
                 adarms=config.pi05,
+                vocab_size=vocab_size,
             )
         )
         llm.lazy_init(rngs=rngs, method="init", use_adarms=[False, True] if config.pi05 else [False, False])

@@ -102,6 +102,13 @@ class PolicySession:
             str
         ) or not prompt.strip()):
             raise ValueError("prompt must be a nonempty string")
+        supported = self.policy.metadata.get("supported_prompts")
+        if (
+            supported and
+            prompt is not None and
+            prompt not in supported
+        ):
+            raise ValueError("Unsupported prompt for this model. See supported_prompts in /health.")
         self.reference = None
         self.prompt = prompt
         self.episode += 1

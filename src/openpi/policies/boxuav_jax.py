@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from pathlib import Path
 
 from flax import traverse_util
@@ -18,14 +19,28 @@ from openpi.policies.boxuav_policy import DrawBoxes
 from openpi.policies.policy import Policy
 from openpi.shared import normalize
 from openpi.shared.boxuav_checkpoint import policy_metadata
+from openpi.shared.jetson import has_jetson_gpu
 
 
-def _restore_params(params_path: Path):
-    """Restore largest tensors first, without simultaneous host copies of the tree."""
+def _restore_params(
+    params_path: Path,
+    vocabulary=None
+):
+    """Restore individual tensors without simultaneous host copies of the tree."""
     sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
     restored = {}
     with ocp.PyTreeCheckpointer() as reader:
         metadata = traverse_util.flatten_dict(reader.metadata(params_path)["params"])
+        if vocabulary is not None:
+            embedding = ("PaliGemma", "llm", "embedder", "input_embedding")
+            key = embedding if embedding in metadata else (*embedding, "value")
+            # Exclude this leaf from the normal full-device Orbax restore.
+            metadata.pop(key)
+            restored[embedding] = vocabulary.restore_embedding(
+                params_path,
+                key,
+                sharding
+            )
         entries = sorted(
             metadata.items(),
             key=lambda entry: math.prod(entry[1].shape),
@@ -93,11 +108,35 @@ def create_policy(
         tokenizer_path=str(tokenizer_path) if tokenizer_path is not None else None,
         machine=machine
     )
-    params = _restore_params(checkpoint_dir / "params")
+    vocabulary = None
+    default_prompt = None
+    # The CLI also defaults to the DJI tokenizer on desktop machines.
+    if (
+        (machine or os.environ.get("OPENPI_MACHINE")) == "dji" and
+        has_jetson_gpu() and
+        info["demo"] == 3 and
+        info["setting"] == 6
+    ):
+        from openpi.policies import boxuav_dji
+
+        vocabulary = boxuav_dji.OnboardVocabulary(tokenizer)
+        config = boxuav_dji.OnboardConfig(
+            **saved["model"],
+            vocab_size=len(vocabulary.rows)
+        )
+        info["supported_prompts"] = boxuav_dji.PROMPTS
+        # Both server warmup and the local inference probe omit the prompt.
+        # Supply the onboard default before BoxUAVInputs applies its fallback.
+        default_prompt = boxuav_dji.MAINTAIN_ALTITUDE
+    params = _restore_params(
+        checkpoint_dir / "params",
+        vocabulary
+    )
     model = config.load(params)
     return Policy(
         model,
         transforms=[
+            transforms.InjectDefaultPrompt(default_prompt),
             BoxUAVInputs(
                 use_depth=config.use_depth,
                 depth_only=config.depth_only,
@@ -119,6 +158,7 @@ def create_policy(
                 tokenizer,
                 discrete_state_input=config.discrete_state_input
             ),
+            *([vocabulary] if vocabulary is not None else []),
             transforms.PadStatesAndActions(config.action_dim),
         ],
         output_transforms=[
