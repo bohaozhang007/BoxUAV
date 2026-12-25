@@ -50,9 +50,10 @@ class Config:
     num_kv_heads: int
     head_dim: int
     lora_configs: dict[str, lora.LoRAConfig] = dataclasses.field(default_factory=dict)
+    mlp_w8a16: bool = False
 
 
-Variant = Literal["dummy", "gemma_300m", "gemma_300m_lora", "gemma_2b", "gemma_2b_lora"]
+Variant = Literal["dummy", "gemma_300m", "gemma_300m_lora", "gemma_2b", "gemma_2b_lora", "gemma_2b_w8a16"]
 
 
 def get_config(variant: Variant) -> Config:
@@ -76,7 +77,7 @@ def get_config(variant: Variant) -> Config:
             num_kv_heads=1,
             head_dim=256,
         )
-    if variant == "gemma_2b":
+    if variant in ("gemma_2b", "gemma_2b_w8a16"):
         return Config(
             width=2048,
             depth=18,
@@ -84,6 +85,7 @@ def get_config(variant: Variant) -> Config:
             num_heads=8,
             num_kv_heads=1,
             head_dim=256,
+            mlp_w8a16=variant == "gemma_2b_w8a16",
         )
     if variant == "gemma_2b_lora":
         return Config(
@@ -330,6 +332,7 @@ class Block(nn.Module):
                     hidden_dim=config.mlp_dim,
                     name=_name("mlp", i),
                     lora_config=config.lora_configs.get("ffn"),
+                    w8a16=config.mlp_w8a16,
                 )(x)
             out.append(x)
             gates.append(gate if x is not None else None)

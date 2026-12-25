@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import orbax.checkpoint as ocp
 
 from openpi import transforms
+from openpi.models import gemma
 from openpi.models.pi0_config import Pi0Config
 from openpi.models.tokenizer import PaligemmaTokenizer
 from openpi.policies.boxuav_policy import BoxUAVInputs
@@ -22,15 +23,47 @@ from openpi.shared.boxuav_checkpoint import policy_metadata
 from openpi.shared.jetson import has_jetson_gpu
 
 
+def _w8a16_keys(
+    metadata: dict,
+    enabled: bool
+) -> set[tuple[str, ...]]:
+    """Validate the backbone MLP before loading and preserve its four stored dtypes."""
+    prefix = ("PaliGemma", "llm", "layers", "mlp")
+    keys = {key[:-1] if key[-1] == "value" else key: key for key in metadata}
+    preserve = set()
+    for name in ("gating_einsum", "linear"):
+        weight = keys.get((*prefix, name))
+        scale = keys.get((*prefix, f"{name}_scale"))
+        if not enabled:
+            if scale is not None or (weight is not None and metadata[weight].dtype == jnp.int8):
+                raise ValueError(f"Quantized {name} requires the gemma_2b_w8a16 variant")
+            continue
+        if weight is None or metadata[weight].dtype != jnp.int8:
+            raise ValueError(f"W8A16 requires INT8 mlp/{name}")
+        if scale is None or metadata[scale].dtype != jnp.float32:
+            raise ValueError(f"W8A16 requires FP32 mlp/{name}_scale")
+        shape = metadata[weight].shape
+        if metadata[scale].shape != (*shape[:-2], 1, shape[-1]):
+            raise ValueError(f"Invalid per-channel scale shape for mlp/{name}")
+        preserve.update((weight, scale))
+    return preserve
+
+
 def _restore_params(
     params_path: Path,
-    vocabulary=None
+    vocabulary=None,
+    *,
+    mlp_w8a16: bool = False
 ):
     """Restore individual tensors without simultaneous host copies of the tree."""
     sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
     restored = {}
     with ocp.PyTreeCheckpointer() as reader:
         metadata = traverse_util.flatten_dict(reader.metadata(params_path)["params"])
+        preserve = _w8a16_keys(
+            metadata,
+            mlp_w8a16
+        )
         if vocabulary is not None:
             embedding = ("PaliGemma", "llm", "embedder", "input_embedding")
             key = embedding if embedding in metadata else (*embedding, "value")
@@ -52,8 +85,8 @@ def _restore_params(
                 ("params",) + key: ocp.ArrayRestoreArgs(
                     sharding=sharding,
                     restore_type=jax.Array,
-                    # Orbax otherwise copies even tensors already in BF16.
-                    dtype=None if value.dtype == jnp.bfloat16 else jnp.bfloat16
+                    # None keeps the stored dtype and avoids a redundant Orbax copy.
+                    dtype=None if key in preserve or value.dtype == jnp.bfloat16 else jnp.bfloat16
                 )
             })
             # An explicit empty transform tree enables partial restore in
@@ -130,7 +163,8 @@ def create_policy(
         default_prompt = boxuav_dji.MAINTAIN_ALTITUDE
     params = _restore_params(
         checkpoint_dir / "params",
-        vocabulary
+        vocabulary,
+        mlp_w8a16=gemma.get_config(config.paligemma_variant).mlp_w8a16
     )
     model = config.load(params)
     return Policy(

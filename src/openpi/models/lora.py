@@ -92,17 +92,58 @@ class FeedForward(nn.Module):
     hidden_dim: int
     # If not None, apply LoRA to the weight.
     lora_config: LoRAConfig | None = None
+    w8a16: bool = False
+
+    def _weight(
+        self,
+        name: str,
+        init_fn: nn.initializers.Initializer,
+        shape: tuple[int, ...]
+    ) -> at.Array:
+        if not self.w8a16:
+            return self.param(
+                name,
+                init_fn,
+                shape
+            )
+
+        # Gemma's nn.scan already selected one layer. Only its weights are
+        # dequantized here; the parameter tree retains INT8 and FP32 scales.
+        weight = self.param(
+            name,
+            nn.initializers.zeros,
+            shape,
+            jnp.int8
+        )
+        scale = self.param(
+            f"{name}_scale",
+            nn.initializers.ones,
+            (*shape[:-2], 1, shape[-1]),
+            jnp.float32
+        )
+        if weight.dtype != jnp.int8 or scale.dtype != jnp.float32:
+            raise TypeError(f"W8A16 expects INT8 {name} and FP32 {name}_scale")
+        return (weight.astype(jnp.float32) * scale).astype(jnp.bfloat16)
 
     def setup(self):
-        self.w_gating = self.param(
+        if self.w8a16 and self.lora_config is not None:
+            raise ValueError("W8A16 requires a checkpoint with LoRA already merged")
+        self.w_gating = self._weight(
             "gating_einsum",
-            nn.initializers.lecun_normal(in_axis=-2, out_axis=-1, batch_axis=(0,)),
-            (2, self.features, self.hidden_dim),
+            nn.initializers.lecun_normal(
+                in_axis=-2,
+                out_axis=-1,
+                batch_axis=(0,)
+            ),
+            (2, self.features, self.hidden_dim)
         )
-        self.w_linear = self.param(
+        self.w_linear = self._weight(
             "linear",
-            nn.initializers.lecun_normal(in_axis=-2, out_axis=-1),
-            (self.hidden_dim, self.features),
+            nn.initializers.lecun_normal(
+                in_axis=-2,
+                out_axis=-1
+            ),
+            (self.hidden_dim, self.features)
         )
         self.w_gating_lora = None
         self.w_linear_lora = None
@@ -123,6 +164,8 @@ class FeedForward(nn.Module):
     @nn.compact
     def __call__(self, x):
         dtype = x.dtype  # original dtype, could be half-precision
+        if self.w8a16 and dtype != jnp.bfloat16:
+            raise TypeError("W8A16 expects BF16 MLP activations")
         ff_gate = self._dot(
             x,
             self.w_gating[0],
