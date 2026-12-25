@@ -11,6 +11,8 @@ export PYTHONPATH="$boxuav_root/src:$boxuav_root/packages/openpi-client/src"
 export PYTHONNOUSERSITE=1
 export JAX_PLATFORMS=cuda
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
+# Match the Jetson residency test while allowing an explicit allocator override.
+export XLA_PYTHON_CLIENT_ALLOCATOR="${XLA_PYTHON_CLIENT_ALLOCATOR:-platform}"
 # The prebuilt plugin's autotuning helper fails on this Orin/L4T combination.
 # Use the default algorithms; retain CUDA checks and actual GPU execution.
 export XLA_FLAGS="--xla_gpu_cuda_data_dir=$boxuav_cuda --xla_gpu_enable_triton_gemm=false --xla_gpu_autotune_level=0"
