@@ -1,10 +1,12 @@
-"""Static input vocabulary for onboard Demo3 Setting 6 inference."""
+"""Compact vocabulary and Gemma inference for onboard Demo3 Setting 6."""
 
 import dataclasses
 import logging
 from pathlib import Path
 
+from flax import traverse_util
 import flax.nnx as nnx
+import flax.nnx.bridge as nnx_bridge
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -44,6 +46,105 @@ class OnboardConfig(Pi0Config):
             rngs=nnx.Rngs(rng),
             vocab_size=self.vocab_size
         )
+
+
+def trim_last_layer(key: tuple[str, ...]) -> bool:
+    """Whether a path relative to llm/layers needs only the first N-1 slices."""
+    return key[0] in ("mlp", "pre_ffw_norm") or key[:2] in (
+        ("attn", "q_einsum"),
+        ("attn", "attn_vec_einsum")
+    )
+
+
+class OnboardLLM(nnx.Module):
+    """Separate the shortened prefix scan from the full action expert scan."""
+
+    def __init__(
+        self,
+        llm: nnx_bridge.ToNNX,
+        trimmed: dict[tuple[str, ...], jax.Array]
+    ):
+        """Install after time precomputation, before Policy captures the weights.
+
+        The loader supplies the shortened arrays directly. Only the prefix
+        pre-attention norm and KV projection still need their final slices.
+        """
+        module = llm.module
+        depth = module.configs[0].depth
+        prefix = {}
+        action = {}
+        for key, param in traverse_util.flatten_dict(llm.layers).items():
+            if trim_last_layer(key):
+                weight = trimmed[key]
+                if weight.shape != (depth - 1, *param.value.shape[1:]):
+                    raise ValueError(f"Unexpected trimmed shape for {key}: {weight.shape}")
+                prefix[key] = nnx.Param(weight)
+            elif key[0] == "pre_attention_norm" or key[:2] == ("attn", "kv_einsum"):
+                prefix[key] = nnx.Param(param.value[:-1])
+            else:
+                action[key] = param
+
+        # Linen scans every parameter in a scope along the same layer axis.
+        # Give each scan its own scope so the action time tables keep all N rows.
+        configs = [
+            dataclasses.replace(
+                config,
+                depth=depth - 1
+            )
+            for config in module.configs
+        ]
+        self.prefix = nnx_bridge.ToNNX(module.clone(configs=configs))
+        self.prefix.linen_attributes = ("embedder", "layers", "last_norm_scale", "last_kv")
+        self.prefix.embedder = llm.embedder
+        self.prefix.layers = traverse_util.unflatten_dict(prefix)
+        self.prefix.last_norm_scale = nnx.Param(llm.layers["pre_attention_norm"]["scale"].value[-1])
+        # Preserve both LoRA factors when the checkpoint has unmerged adapters.
+        self.prefix.last_kv = {
+            name: nnx.Param(param.value[-1])
+            for name, param in llm.layers["attn"]["kv_einsum"].items()
+        }
+        self.action = nnx_bridge.ToNNX(module)
+        self.action.linen_attributes = ("layers", "final_norm_1")
+        self.action.layers = traverse_util.unflatten_dict(action)
+        self.action.final_norm_1 = llm.final_norm_1
+
+    def __call__(
+        self,
+        inputs,
+        *,
+        positions=None,
+        mask=None,
+        method=None,
+        kv_cache=None,
+        adarms_cond=None
+    ):
+        if method == "embed":
+            return self.prefix(
+                inputs,
+                method="embed"
+            )
+        prefix, suffix = inputs
+        if prefix is None:
+            return self.action(
+                inputs,
+                positions=positions,
+                mask=mask,
+                kv_cache=kv_cache,
+                adarms_cond=adarms_cond
+            )
+        if (
+            suffix is not None or
+            kv_cache is not None or
+            adarms_cond is not None
+        ):
+            raise ValueError("Onboard prefix prefill requires a standalone prefix")
+        cache = self.prefix(
+            prefix,
+            positions,
+            mask,
+            method="prefill_with_final_kv"
+        )
+        return [None, None], cache
 
 
 class OnboardVocabulary:

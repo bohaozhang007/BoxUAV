@@ -419,6 +419,75 @@ class Module(nn.Module):
     def embed(self, tokens: at.Int[at.Array, "b t"]) -> at.Float[at.Array, "b t d"]:
         return self.embedder.encode(tokens).astype(self.embed_dtype)
 
+    @nn.compact
+    @at.typecheck
+    def prefill_with_final_kv(
+        self,
+        tokens: at.Float[at.Array, "b t d"],
+        positions: at.Int[at.Array, "b t"],
+        mask: at.Bool[at.Array, "b t t"]
+    ) -> KVCache:
+        """Build the prefix cache with only the KV projection in the final block.
+
+        The prefix module's scan contains the first N-1 blocks. The action expert
+        consumes all N cache entries and never reads the final prefix activations.
+        """
+        if jnp.dtype(self.embed_dtype) != jnp.bfloat16:
+            raise ValueError("Final KV prefill requires BF16 activations")
+        config = self.configs[0]
+        hidden, (keys, values) = self.layers(
+            [tokens.astype(self.embed_dtype)] + [None] * (len(self.configs) - 1),
+            None,
+            positions,
+            mask[:, None, :, :],
+            [None] * len(self.configs),
+            True
+        )
+
+        x = hidden[0]
+        scale = self.param(
+            "last_norm_scale",
+            nn.initializers.zeros_init(),
+            (config.width,),
+            jnp.bfloat16
+        )
+        variance = jnp.mean(
+            jnp.square(x.astype(jnp.float32)),
+            axis=-1,
+            keepdims=True
+        )
+        unit = x * jnp.reciprocal(jnp.sqrt(variance + 1e-6))
+        # Outside the scan XLA can retain the gain in FP32. Match the original
+        # BF16 rounding of 1 + scale before multiplying the normalized tokens.
+        gain = jax.lax.reduce_precision(
+            1.0 + scale.astype(jnp.float32),
+            exponent_bits=8,
+            mantissa_bits=7
+        )
+        project = lora.Einsum(
+            shape=(2, config.num_kv_heads, config.width, config.head_dim),
+            lora_config=config.lora_configs.get("attn"),
+            name="last_kv"
+        )
+        last_key, last_value = project(
+            "BSD,2KDH->2BSKH",
+            (unit * gain).astype(x.dtype)
+        )
+        last_key = _apply_rope(
+            last_key,
+            positions=positions
+        )
+        return (
+            jnp.concatenate(
+                (keys, last_key[None]),
+                axis=0
+            ),
+            jnp.concatenate(
+                (values, last_value[None]),
+                axis=0
+            )
+        )
+
     @at.typecheck
     def __call__(
         self,

@@ -28,6 +28,7 @@ from openpi.shared.jetson import has_jetson_gpu
 
 
 _TIME_NORMS = ("pre_attention_norm_1", "pre_ffw_norm_1", "final_norm_1")
+_LLM_LAYERS = ("PaliGemma", "llm", "layers")
 
 
 def _onboard_time_tables(
@@ -111,9 +112,13 @@ def _restore_params(
     vocabulary=None,
     *,
     mlp_w8a16: bool = False,
-    cached_time: bool = False
+    cached_time: bool = False,
+    trimmed_out: dict[tuple[str, ...], jax.Array] | None = None
 ):
-    """Restore individual tensors without simultaneous host copies of the tree."""
+    """Restore one tensor at a time, optionally returning shortened layers in trimmed_out."""
+    if trimmed_out is not None:
+        from openpi.policies import boxuav_dji
+
     sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
     restored = {}
     with ocp.PyTreeCheckpointer() as reader:
@@ -147,11 +152,27 @@ def _restore_params(
             reverse=True
         )
         for index, (key, value) in enumerate(entries):
+            output_key = key[:-1] if key[-1] == "value" else key
+            if trimmed_out is not None and output_key == ("PaliGemma", "llm", "final_norm", "scale"):
+                # Only the action expert consumes a final normalized output.
+                restored[output_key] = jax.ShapeDtypeStruct(
+                    value.shape,
+                    jnp.bfloat16
+                )
+                continue
+            trim = (
+                trimmed_out is not None and
+                output_key[:3] == _LLM_LAYERS and
+                boxuav_dji.trim_last_layer(output_key[3:])
+            )
             item = traverse_util.unflatten_dict({("params",) + key: value})
             restore_args = traverse_util.unflatten_dict({
                 ("params",) + key: ocp.ArrayRestoreArgs(
                     sharding=sharding,
                     restore_type=jax.Array,
+                    # Orbax truncates the layer axis before transferring to the GPU.
+                    global_shape=(value.shape[0] - 1, *value.shape[1:]) if trim else None,
+                    strict=not trim,
                     # None keeps the stored dtype and avoids a redundant Orbax copy.
                     dtype=None if key in preserve or value.dtype == jnp.bfloat16 else jnp.bfloat16
                 )
@@ -168,8 +189,16 @@ def _restore_params(
             )
             leaf = traverse_util.flatten_dict(part)[("params",) + key]
             leaf.block_until_ready()
-            output_key = key[:-1] if key[-1] == "value" else key
-            restored[output_key] = leaf
+            if trim:
+                # config.load validates the original tree. OnboardLLM replaces
+                # these shape-only entries after building the action time tables.
+                trimmed_out[output_key[3:]] = leaf
+                restored[output_key] = jax.ShapeDtypeStruct(
+                    value.shape,
+                    leaf.dtype
+                )
+            else:
+                restored[output_key] = leaf
             del part
             if index % 10 == 0 or index + 1 == len(entries):
                 print(
@@ -230,17 +259,24 @@ def create_policy(
         # Supply the onboard default before BoxUAVInputs applies its fallback.
         default_prompt = boxuav_dji.MAINTAIN_ALTITUDE
     time_path = checkpoint_dir / "assets" / "time_conditions.npz"
+    dji_gpu = dji_onboard and jax.default_backend() == "gpu"
     cached_time = (
-        dji_onboard and
-        jax.default_backend() == "gpu" and
+        dji_gpu and
         time_path.is_file() and
         time_path.stat().st_mtime_ns >= (checkpoint_dir / "params" / "manifest.ocdbt").stat().st_mtime_ns
     )
+    trim_prefix = (
+        dji_gpu and
+        jnp.dtype(config.dtype) == jnp.bfloat16 and
+        config.paligemma_variant in ("gemma_2b_lora", "gemma_2b_w8a16")
+    )
+    trimmed = {} if trim_prefix else None
     params = _restore_params(
         checkpoint_dir / "params",
         vocabulary,
         mlp_w8a16=gemma.get_config(config.paligemma_variant).mlp_w8a16,
-        cached_time=cached_time
+        cached_time=cached_time,
+        trimmed_out=trimmed
     )
     model = config.load(params)
     if dji_onboard:
@@ -251,6 +287,16 @@ def create_policy(
             time_path,
             cached_time
         )
+        if trimmed is not None:
+            model.PaliGemma.llm = boxuav_dji.OnboardLLM(
+                model.PaliGemma.llm,
+                trimmed
+            )
+            logging.info(
+                "event=onboard_final_kv variant=%s trimmed_tensors=%d",
+                config.paligemma_variant,
+                len(trimmed)
+            )
     return Policy(
         model,
         transforms=[
