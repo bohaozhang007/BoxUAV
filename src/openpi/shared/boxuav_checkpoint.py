@@ -47,6 +47,7 @@ def policy_metadata(
     if checkpoint_dir.is_relative_to(CHECKPOINT_ROOT):
         relative = checkpoint_dir.relative_to(CHECKPOINT_ROOT).as_posix()
     return {
+        "model": "BoxUAV",
         "checkpoint_dir": relative,
         "demo": 3 if demo3 else 2,
         "setting": setting,
