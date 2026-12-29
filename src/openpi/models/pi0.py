@@ -17,10 +17,6 @@ from openpi.shared import array_typing as at
 logger = logging.getLogger("openpi")
 
 _DEFAULT_NUM_STEPS = 10
-_REFERENCE_KEYS = ("reference_rgb", "reference_crop")
-# Each reference view carries SigLIP tokens and a mask. The box MLP
-# contributes a single array shared by both views.
-ReferenceFeatures = dict[str, tuple[jax.Array, jax.Array] | jax.Array]
 
 
 def make_attn_mask(input_mask, mask_ar):
@@ -317,41 +313,18 @@ class Pi0(_model.BaseModel):
             sum(table.nbytes for table in tables)
         )
 
-    def _encode_reference_box(
+    def encode_reference_box(
         self,
         box: jax.Array
     ) -> jax.Array:
         return self.ref_encoder_out(nnx.gelu(self.ref_encoder_in(box)))
 
     @at.typecheck
-    def encode_reference(
-        self,
-        obs: _model.Observation
-    ) -> ReferenceFeatures:
-        """Encode the Setting 6 reference views and box once per episode."""
-        if "reference_crop" not in self.image_keys:
-            raise ValueError("Reference caching requires BoxUAV Setting 6.")
-        obs = _model.preprocess_observation(
-            None,
-            obs,
-            train=False,
-            image_keys=_REFERENCE_KEYS
-        )
-        features: ReferenceFeatures = {"reference_box_tokens": self._encode_reference_box(obs.reference_box)}
-        for name in _REFERENCE_KEYS:
-            tokens, _ = self.PaliGemma.img(
-                obs.images[name],
-                train=False
-            )
-            features[name] = (tokens, obs.image_masks[name])
-        return features
-
-    @at.typecheck
     def embed_prefix(
         self,
         obs: _model.Observation,
         *,
-        reference_features: ReferenceFeatures | None = None
+        reference_box_tokens: jax.Array | None = None
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
         at.Bool[at.Array, "b s"],
@@ -362,29 +335,20 @@ class Pi0(_model.BaseModel):
         tokens = []
         roi_tokens = []
         roi_masks = []
-        reference_tokens = None
-        if reference_features is not None:
-            views = reference_features.keys() - {"reference_box_tokens"}
-            if "reference_crop" not in self.image_keys or views != set(_REFERENCE_KEYS):
-                raise ValueError("Expected both Setting 6 reference views.")
-            reference_tokens = reference_features.get("reference_box_tokens")
         # Setting 6 encodes both crops after the full frames with the same SigLIP weights.
         for name in self.image_keys:
-            if reference_features is not None and name in reference_features:
-                image_tokens, image_mask = reference_features[name]
-            else:
-                image = obs.images[name]
-                image_mask = obs.image_masks[name]
-                depth_image = obs.depth_images[name] if self.use_depth and obs.depth_images is not None else None
-                if self.depth_only:
-                    if depth_image is None:
-                        raise ValueError("depth_only requires both reference and current depth images.")
-                    image = None
-                image_tokens, image_features = self.PaliGemma.img(
-                    image,
-                    depth_image=depth_image,
-                    train=False
-                )
+            image = obs.images[name]
+            image_mask = obs.image_masks[name]
+            depth_image = obs.depth_images[name] if self.use_depth and obs.depth_images is not None else None
+            if self.depth_only:
+                if depth_image is None:
+                    raise ValueError("depth_only requires both reference and current depth images.")
+                image = None
+            image_tokens, image_features = self.PaliGemma.img(
+                image,
+                depth_image=depth_image,
+                train=False
+            )
             tokens.append(image_tokens)
             input_mask.append(
                 einops.repeat(
@@ -412,13 +376,12 @@ class Pi0(_model.BaseModel):
                 roi_masks.append(obs.image_masks[name][:, None])
 
         batch_size, _, width = image_tokens.shape
-        # Training and callers with a views-only cache still run the full MLP.
-        if reference_tokens is None:
-            reference_tokens = self._encode_reference_box(obs.reference_box)
+        if reference_box_tokens is None:
+            reference_box_tokens = self.encode_reference_box(obs.reference_box)
         current_tokens = self.current_encoder_out(nnx.gelu(self.current_encoder_in(obs.target_box)))
         box_tokens = jnp.concatenate(
             [
-                reference_tokens.reshape(
+                reference_box_tokens.reshape(
                     batch_size,
                     2,
                     width
@@ -576,7 +539,7 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = _DEFAULT_NUM_STEPS,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
-        reference_features: ReferenceFeatures | None = None,
+        reference_box_tokens: jax.Array | None = None,
     ) -> _model.Actions:
         if self._time_table_steps is not None:
             if not isinstance(
@@ -584,15 +547,11 @@ class Pi0(_model.BaseModel):
                 int
             ) or num_steps != self._time_table_steps:
                 raise ValueError(f"Precomputed time conditions require a static num_steps={self._time_table_steps}")
-        # Cached requests may omit reference pixels entirely.
-        image_keys = self.image_keys
-        if reference_features is not None:
-            image_keys = tuple(name for name in image_keys if name not in _REFERENCE_KEYS)
         observation = _model.preprocess_observation(
             None,
             observation,
             train=False,
-            image_keys=image_keys
+            image_keys=self.image_keys
         )
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
@@ -604,7 +563,7 @@ class Pi0(_model.BaseModel):
         # first fill KV cache with a forward pass of the prefix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(
             observation,
-            reference_features=reference_features
+            reference_box_tokens=reference_box_tokens
         )
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1

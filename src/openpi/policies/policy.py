@@ -23,11 +23,12 @@ BasePolicy: TypeAlias = _base_policy.BasePolicy
 
 @dataclasses.dataclass
 class _ReferenceCache:
-    """The episode's prepared reference views, padded box and device tokens."""
+    """Keep prepared pixels and box tokens. SigLIP always sees all four views."""
 
     images: dict[str, np.ndarray]
+    masks: dict[str, np.bool_]
     padded_box: np.ndarray
-    features: dict
+    box_tokens: jax.Array
 
 
 def _jax_batch(inputs: dict) -> dict:
@@ -63,7 +64,7 @@ class Policy(BasePolicy):
             pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda:0").
                           Only relevant when is_pytorch=True.
             is_pytorch: Whether the model is a PyTorch model. If False, assumes JAX model.
-            cache_reference_features: Reuse reference preprocessing and SigLIP tokens for JAX Demo3 Setting 6.
+            cache_reference_features: Reuse reference preprocessing and box MLP output for JAX Demo3 Setting 6.
         """
         self._model = model
         self._input_transform = _transforms.compose(transforms)
@@ -88,7 +89,7 @@ class Policy(BasePolicy):
                 self._metadata.get("demo") == 3 and
                 self._metadata.get("setting") == 6
             ):
-                self._encode_reference = nnx_utils.module_jit(model.encode_reference)
+                self._encode_reference = nnx_utils.module_jit(model.encode_reference_box)
 
     @override
     def reset(self) -> None:
@@ -111,24 +112,19 @@ class Policy(BasePolicy):
                 None
             )
             data["_cached_reference_box"] = cached.padded_box
-            return self._input_transform(data), cached, True
+            inputs = self._input_transform(data)
+            inputs["image"].update(cached.images)
+            inputs["image_mask"].update(cached.masks)
+            return inputs, cached, True
 
         inputs = self._input_transform(data)
-        # Both paths send only current pixels to the action sampler.
         names = ("reference_rgb", "reference_crop")
-        images = {name: inputs["image"].pop(name) for name in names}
-        reference = {
-            "image": images,
-            "image_mask": {name: inputs["image_mask"].pop(name) for name in names},
-            "reference_box": inputs["reference_box"],
-            "state": inputs["state"],
-            "target_box": inputs["target_box"],
-        }
-        features = self._encode_reference(_model.Observation.from_dict(_jax_batch(reference)))
+        box = inputs["reference_box"].copy()
         cached = _ReferenceCache(
-            images=images,
-            padded_box=inputs["reference_box"].copy(),
-            features=features
+            images={name: inputs["image"][name].copy() for name in names},
+            masks={name: inputs["image_mask"][name] for name in names},
+            padded_box=box,
+            box_tokens=self._encode_reference(jnp.asarray(box)[None, ...])
         )
         self._reference_cache = cached
         return inputs, cached, False
@@ -152,7 +148,7 @@ class Policy(BasePolicy):
         input_images = None
         if self._encode_reference is not None:
             inputs, cached, reference_cache_hit = self._prepare_cached_inputs(inputs)
-            sample_kwargs["reference_features"] = cached.features
+            sample_kwargs["reference_box_tokens"] = cached.box_tokens
             if return_input_images:
                 # Keep previews on the host and protect the cache from caller edits.
                 input_images = {
