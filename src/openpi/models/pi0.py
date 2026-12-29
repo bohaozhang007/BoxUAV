@@ -18,8 +18,9 @@ logger = logging.getLogger("openpi")
 
 _DEFAULT_NUM_STEPS = 10
 _REFERENCE_KEYS = ("reference_rgb", "reference_crop")
-# SigLIP tokens and the image validity mask for each reference view.
-ReferenceFeatures = dict[str, tuple[jax.Array, jax.Array]]
+# Each reference view carries SigLIP tokens and a mask. The box MLP
+# contributes a single array shared by both views.
+ReferenceFeatures = dict[str, tuple[jax.Array, jax.Array] | jax.Array]
 
 
 def make_attn_mask(input_mask, mask_ar):
@@ -316,12 +317,18 @@ class Pi0(_model.BaseModel):
             sum(table.nbytes for table in tables)
         )
 
+    def _encode_reference_box(
+        self,
+        box: jax.Array
+    ) -> jax.Array:
+        return self.ref_encoder_out(nnx.gelu(self.ref_encoder_in(box)))
+
     @at.typecheck
     def encode_reference(
         self,
         obs: _model.Observation
     ) -> ReferenceFeatures:
-        """Encode Setting 6 reference views once for reuse by the inference policy."""
+        """Encode the Setting 6 reference views and box once per episode."""
         if "reference_crop" not in self.image_keys:
             raise ValueError("Reference caching requires BoxUAV Setting 6.")
         obs = _model.preprocess_observation(
@@ -330,7 +337,7 @@ class Pi0(_model.BaseModel):
             train=False,
             image_keys=_REFERENCE_KEYS
         )
-        features = {}
+        features: ReferenceFeatures = {"reference_box_tokens": self._encode_reference_box(obs.reference_box)}
         for name in _REFERENCE_KEYS:
             tokens, _ = self.PaliGemma.img(
                 obs.images[name],
@@ -355,9 +362,12 @@ class Pi0(_model.BaseModel):
         tokens = []
         roi_tokens = []
         roi_masks = []
+        reference_tokens = None
         if reference_features is not None:
-            if "reference_crop" not in self.image_keys or set(reference_features) != set(_REFERENCE_KEYS):
+            views = reference_features.keys() - {"reference_box_tokens"}
+            if "reference_crop" not in self.image_keys or views != set(_REFERENCE_KEYS):
                 raise ValueError("Expected both Setting 6 reference views.")
+            reference_tokens = reference_features.get("reference_box_tokens")
         # Setting 6 encodes both crops after the full frames with the same SigLIP weights.
         for name in self.image_keys:
             if reference_features is not None and name in reference_features:
@@ -402,7 +412,9 @@ class Pi0(_model.BaseModel):
                 roi_masks.append(obs.image_masks[name][:, None])
 
         batch_size, _, width = image_tokens.shape
-        reference_tokens = self.ref_encoder_out(nnx.gelu(self.ref_encoder_in(obs.reference_box)))
+        # Training and callers with a views-only cache still run the full MLP.
+        if reference_tokens is None:
+            reference_tokens = self._encode_reference_box(obs.reference_box)
         current_tokens = self.current_encoder_out(nnx.gelu(self.current_encoder_in(obs.target_box)))
         box_tokens = jnp.concatenate(
             [
