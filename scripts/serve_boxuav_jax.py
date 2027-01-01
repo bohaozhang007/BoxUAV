@@ -39,6 +39,11 @@ class PolicySession:
     ):
         self.policy = policy
         self.use_depth = policy.metadata["use_depth"]
+        self.cache_reference = getattr(
+            policy,
+            "_encode_reference",
+            None
+        ) is not None
         self.horizon = int(policy.metadata["action_horizon"])
         if self.horizon < 2:
             raise ValueError("At least two predicted actions are required")
@@ -72,6 +77,9 @@ class PolicySession:
             if actions.shape != (self.horizon, 4) or not np.isfinite(actions).all():
                 raise RuntimeError("Policy returned an invalid action chunk")
         except Exception as exc:
+            if self.cache_reference and self.reference is None:
+                # A failed first prediction may already have populated the policy cache.
+                self.policy.reset()
             raise RuntimeError("Policy inference failed") from exc
         return actions, preview
 
@@ -109,6 +117,7 @@ class PolicySession:
             prompt not in supported
         ):
             raise ValueError("Unsupported prompt for this model. See supported_prompts in /health.")
+        self.policy.reset()
         self.reference = None
         self.prompt = prompt
         self.episode += 1
@@ -145,12 +154,13 @@ class PolicySession:
         )
         started = time.perf_counter()
         inputs = {
-            "reference_rgb": first["rgb"],
             "current_rgb": current["rgb"],
-            "reference_box": first["box"],
             "target_box": current["box"],
             "state": state,
         }
+        if self.reference is None or not self.cache_reference:
+            inputs["reference_rgb"] = first["rgb"]
+            inputs["reference_box"] = first["box"]
         if self.prompt is not None:
             inputs["prompt"] = self.prompt
         if self.use_depth:
@@ -160,7 +170,9 @@ class PolicySession:
             inputs,
             return_preview=data.get("return_preview") is True
         )
-        self.reference = first
+        if self.reference is None:
+            # Only the initial pose is needed to compute subsequent relative states.
+            self.reference = {"pose": first["pose"]} if self.cache_reference else first
         self.round += 1
         elapsed = time.perf_counter() - started
         chunk = actions.tolist()

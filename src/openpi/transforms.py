@@ -209,14 +209,26 @@ class ResizeImages(DataTransformFn):
     """Resize/pad unbatched RGB, optional log-depth, and aligned xyxy boxes.
 
     Boxes are normalized to their input images on entry and to the padded images on return.
+    Cached Setting 6 inputs omit the reference image and supply its already padded box.
     Depth is already normalized to [-1, 1]; padding uses -1.
     """
 
     height: int
     width: int
 
-    def __call__(self, data: DataDict) -> DataDict:
+    def __call__(
+        self,
+        data: DataDict
+    ) -> DataDict:
         for image_key, box_key in (("reference_rgb", "reference_box"), ("current_rgb", "target_box")):
+            if (
+                image_key == "reference_rgb" and
+                image_key not in data["image"] and
+                "current_crop" in data["image"] and
+                box_key in data and
+                data.get("depth") is None
+            ):
+                continue
             image = data["image"][image_key]
             height, width = image.shape[:2]
             # Match the integer rounding and centered padding used by resize_with_pad.

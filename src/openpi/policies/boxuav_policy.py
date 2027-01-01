@@ -117,6 +117,8 @@ class BoxUAVInputs(transforms.DataTransformFn):
     [x, y, z, yaw] relative to the initial pose, in meters and radians.
     With depth enabled, reference_depth/current_depth contain aligned meters in HW or HW1 layout.
     Setting 6 adds unmarked reference_crop/current_crop views before full-frame resizing.
+    On a Setting 6 cache hit the policy omits reference_rgb and passes the normalized
+    box from the padded reference frame as _cached_reference_box.
     Both boxes are required at training and inference. Training also supplies actions [H, 4]:
     [dx_body, dy_body, dz_body, dyaw], in meters and radians.
     """
@@ -142,12 +144,23 @@ class BoxUAVInputs(transforms.DataTransformFn):
         self,
         data: dict
     ) -> dict:
-        images = {key: _parse_image(data[key]) for key in ("reference_rgb", "current_rgb")}
-        if self.use_rgb_crop:
-            for image_key, box_key, crop_key in (
-                ("reference_rgb", "reference_box", "reference_crop"),
-                ("current_rgb", "target_box", "current_crop"),
+        views = (
+            ("reference_rgb", "reference_box", "reference_crop"),
+            ("current_rgb", "target_box", "current_crop"),
+        )
+        cached_box = data.get("_cached_reference_box")
+        if cached_box is not None:
+            if (
+                not self.use_rgb_crop or
+                "reference_rgb" in data or
+                "actions" in data
             ):
+                raise ValueError("Cached reference boxes require current-only Setting 6 inference.")
+            views = views[1:]
+
+        images = {name: _parse_image(data[name]) for name, _, _ in views}
+        if self.use_rgb_crop:
+            for image_key, box_key, crop_key in views:
                 images[crop_key] = _crop_rgb(
                     images[image_key],
                     np.asarray(data[box_key]),
@@ -169,8 +182,10 @@ class BoxUAVInputs(transforms.DataTransformFn):
             ),
         }
 
-        # ResizeImages will subsequently update these normalized boxes for its padding.
-        for image_key, box_key in (("reference_rgb", "reference_box"), ("current_rgb", "target_box")):
+        if cached_box is not None:
+            inputs["reference_box"] = cached_box
+        # Only boxes from raw images need normalization and subsequent padding.
+        for image_key, box_key, _ in views:
             height, width = images[image_key].shape[:2]
             box = np.asarray(
                 data[box_key],
@@ -229,6 +244,14 @@ class DrawBoxes(transforms.DataTransformFn):
         if not self.enabled:
             return data
         for image_key, box_key in (("reference_rgb", "reference_box"), ("current_rgb", "target_box")):
+            if (
+                image_key == "reference_rgb" and
+                image_key not in data["image"] and
+                "current_crop" in data["image"] and
+                box_key in data and
+                data.get("depth") is None
+            ):
+                continue
             image = data["image"][image_key]
             height, width = image.shape[:2]
             box = np.asarray(

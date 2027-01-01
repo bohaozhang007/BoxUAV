@@ -17,6 +17,9 @@ from openpi.shared import array_typing as at
 logger = logging.getLogger("openpi")
 
 _DEFAULT_NUM_STEPS = 10
+_REFERENCE_KEYS = ("reference_rgb", "reference_crop")
+# SigLIP tokens and the image validity mask for each reference view.
+ReferenceFeatures = dict[str, tuple[jax.Array, jax.Array]]
 
 
 def make_attn_mask(input_mask, mask_ar):
@@ -314,9 +317,34 @@ class Pi0(_model.BaseModel):
         )
 
     @at.typecheck
-    def embed_prefix(
+    def encode_reference(
         self,
         obs: _model.Observation
+    ) -> ReferenceFeatures:
+        """Encode Setting 6 reference views once for reuse by the inference policy."""
+        if "reference_crop" not in self.image_keys:
+            raise ValueError("Reference caching requires BoxUAV Setting 6.")
+        obs = _model.preprocess_observation(
+            None,
+            obs,
+            train=False,
+            image_keys=_REFERENCE_KEYS
+        )
+        features = {}
+        for name in _REFERENCE_KEYS:
+            tokens, _ = self.PaliGemma.img(
+                obs.images[name],
+                train=False
+            )
+            features[name] = (tokens, obs.image_masks[name])
+        return features
+
+    @at.typecheck
+    def embed_prefix(
+        self,
+        obs: _model.Observation,
+        *,
+        reference_features: ReferenceFeatures | None = None
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
         at.Bool[at.Array, "b s"],
@@ -327,23 +355,30 @@ class Pi0(_model.BaseModel):
         tokens = []
         roi_tokens = []
         roi_masks = []
+        if reference_features is not None:
+            if "reference_crop" not in self.image_keys or set(reference_features) != set(_REFERENCE_KEYS):
+                raise ValueError("Expected both Setting 6 reference views.")
         # Setting 6 encodes both crops after the full frames with the same SigLIP weights.
         for name in self.image_keys:
-            image = obs.images[name]
-            depth_image = obs.depth_images[name] if self.use_depth and obs.depth_images is not None else None
-            if self.depth_only:
-                if depth_image is None:
-                    raise ValueError("depth_only requires both reference and current depth images.")
-                image = None
-            image_tokens, image_features = self.PaliGemma.img(
-                image,
-                depth_image=depth_image,
-                train=False
-            )
+            if reference_features is not None and name in reference_features:
+                image_tokens, image_mask = reference_features[name]
+            else:
+                image = obs.images[name]
+                image_mask = obs.image_masks[name]
+                depth_image = obs.depth_images[name] if self.use_depth and obs.depth_images is not None else None
+                if self.depth_only:
+                    if depth_image is None:
+                        raise ValueError("depth_only requires both reference and current depth images.")
+                    image = None
+                image_tokens, image_features = self.PaliGemma.img(
+                    image,
+                    depth_image=depth_image,
+                    train=False
+                )
             tokens.append(image_tokens)
             input_mask.append(
                 einops.repeat(
-                    obs.image_masks[name],
+                    image_mask,
                     "b -> b s",
                     s=image_tokens.shape[1],
                 )
@@ -529,6 +564,7 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = _DEFAULT_NUM_STEPS,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
+        reference_features: ReferenceFeatures | None = None,
     ) -> _model.Actions:
         if self._time_table_steps is not None:
             if not isinstance(
@@ -536,11 +572,15 @@ class Pi0(_model.BaseModel):
                 int
             ) or num_steps != self._time_table_steps:
                 raise ValueError(f"Precomputed time conditions require a static num_steps={self._time_table_steps}")
+        # Cached requests may omit reference pixels entirely.
+        image_keys = self.image_keys
+        if reference_features is not None:
+            image_keys = tuple(name for name in image_keys if name not in _REFERENCE_KEYS)
         observation = _model.preprocess_observation(
             None,
             observation,
             train=False,
-            image_keys=self.image_keys
+            image_keys=image_keys
         )
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
@@ -550,7 +590,10 @@ class Pi0(_model.BaseModel):
             noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
 
         # first fill KV cache with a forward pass of the prefix
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(
+            observation,
+            reference_features=reference_features
+        )
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)

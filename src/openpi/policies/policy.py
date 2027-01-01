@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+import dataclasses
 import logging
 import pathlib
 import time
@@ -20,6 +21,22 @@ from openpi.shared import nnx_utils
 BasePolicy: TypeAlias = _base_policy.BasePolicy
 
 
+@dataclasses.dataclass
+class _ReferenceCache:
+    """The episode's prepared reference views, padded box and device tokens."""
+
+    images: dict[str, np.ndarray]
+    padded_box: np.ndarray
+    features: dict
+
+
+def _jax_batch(inputs: dict) -> dict:
+    return jax.tree.map(
+        lambda x: jnp.asarray(x)[np.newaxis, ...],
+        inputs
+    )
+
+
 class Policy(BasePolicy):
     def __init__(
         self,
@@ -32,6 +49,7 @@ class Policy(BasePolicy):
         metadata: dict[str, Any] | None = None,
         pytorch_device: str = "cpu",
         is_pytorch: bool = False,
+        cache_reference_features: bool = True,
     ):
         """Initialize the Policy.
 
@@ -45,6 +63,7 @@ class Policy(BasePolicy):
             pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda:0").
                           Only relevant when is_pytorch=True.
             is_pytorch: Whether the model is a PyTorch model. If False, assumes JAX model.
+            cache_reference_features: Reuse reference preprocessing and SigLIP tokens for JAX Demo3 Setting 6.
         """
         self._model = model
         self._input_transform = _transforms.compose(transforms)
@@ -53,6 +72,8 @@ class Policy(BasePolicy):
         self._metadata = metadata or {}
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
+        self._encode_reference = None
+        self._reference_cache: _ReferenceCache | None = None
 
         if self._is_pytorch_model:
             self._model = self._model.to(pytorch_device)
@@ -62,6 +83,55 @@ class Policy(BasePolicy):
             # JAX model setup
             self._sample_actions = nnx_utils.module_jit(model.sample_actions)
             self._rng = rng or jax.random.key(0)
+            if (
+                cache_reference_features and
+                self._metadata.get("demo") == 3 and
+                self._metadata.get("setting") == 6
+            ):
+                self._encode_reference = nnx_utils.module_jit(model.encode_reference)
+
+    @override
+    def reset(self) -> None:
+        """Start a new episode. The next inference establishes its reference."""
+        self._reference_cache = None
+
+    def _prepare_cached_inputs(
+        self,
+        data: dict
+    ) -> tuple[dict, _ReferenceCache, bool]:
+        """Reuse the first reference until reset(), regardless of later input frames."""
+        cached = self._reference_cache
+        if cached is not None:
+            data.pop(
+                "reference_rgb",
+                None
+            )
+            data.pop(
+                "reference_box",
+                None
+            )
+            data["_cached_reference_box"] = cached.padded_box
+            return self._input_transform(data), cached, True
+
+        inputs = self._input_transform(data)
+        # Both paths send only current pixels to the action sampler.
+        names = ("reference_rgb", "reference_crop")
+        images = {name: inputs["image"].pop(name) for name in names}
+        reference = {
+            "image": images,
+            "image_mask": {name: inputs["image_mask"].pop(name) for name in names},
+            "reference_box": inputs["reference_box"],
+            "state": inputs["state"],
+            "target_box": inputs["target_box"],
+        }
+        features = self._encode_reference(_model.Observation.from_dict(_jax_batch(reference)))
+        cached = _ReferenceCache(
+            images=images,
+            padded_box=inputs["reference_box"].copy(),
+            features=features
+        )
+        self._reference_cache = cached
+        return inputs, cached, False
 
     @override
     def infer(
@@ -71,14 +141,33 @@ class Policy(BasePolicy):
         noise: np.ndarray | None = None,
         return_input_images: bool = False,
     ) -> dict:  # type: ignore[misc]
+        """With reference caching, supply the reference on the first call after reset().
+
+        Later calls may omit reference_rgb and reference_box. Call reset() before
+        changing the reference image or target within a session.
+        """
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
-        inputs = self._input_transform(inputs)
-        # Keep the transformed RGB arrays on the host, before batching and device transfer.
-        input_images = inputs["image"] if return_input_images else None
+        sample_kwargs = dict(self._sample_kwargs)
+        input_images = None
+        if self._encode_reference is not None:
+            inputs, cached, reference_cache_hit = self._prepare_cached_inputs(inputs)
+            sample_kwargs["reference_features"] = cached.features
+            if return_input_images:
+                # Keep previews on the host and protect the cache from caller edits.
+                input_images = {
+                    "reference_rgb": cached.images["reference_rgb"].copy(),
+                    "current_rgb": inputs["image"]["current_rgb"],
+                    "reference_crop": cached.images["reference_crop"].copy(),
+                    "current_crop": inputs["image"]["current_crop"],
+                }
+        else:
+            inputs = self._input_transform(inputs)
+            if return_input_images:
+                input_images = inputs["image"]
         if not self._is_pytorch_model:
             # Make a batch and convert to jax.Array.
-            inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
+            inputs = _jax_batch(inputs)
             self._rng, sample_rng_or_pytorch_device = jax.random.split(self._rng)
         else:
             # Convert inputs to PyTorch tensors and move to correct device
@@ -88,7 +177,6 @@ class Policy(BasePolicy):
             sample_rng_or_pytorch_device = self._pytorch_device
 
         # Prepare kwargs for sample_actions
-        sample_kwargs = dict(self._sample_kwargs)
         if noise is not None:
             noise = torch.from_numpy(noise).to(self._pytorch_device) if self._is_pytorch_model else jnp.asarray(noise)
 
@@ -114,6 +202,8 @@ class Policy(BasePolicy):
         outputs["policy_timing"] = {
             "infer_ms": model_time * 1000,
         }
+        if self._encode_reference is not None:
+            outputs["policy_timing"]["reference_cache_hit"] = reference_cache_hit
         return outputs
 
     @property
